@@ -51,7 +51,7 @@ function snapshot(revision, state = 'listening', details = {}) {
 function browser() {
   const nodes = Object.fromEntries([
     'source', 'allowed', 'panes', 'lock', 'mode', 'device', 'debug', 'action', 'status',
-    'message', 'error', 'source-note', 'retry-sources', 'export', 'board',
+    'message', 'error', 'source-note', 'refresh-sources', 'export', 'board',
   ].map((id) => [id, new Element(id)]));
   nodes.allowed.append(...['it', 'en', 'vi'].map((lang) => new Element('input', lang)));
   nodes.panes.append(...['it', 'vi'].map((lang) => new Element('input', lang)));
@@ -144,10 +144,13 @@ function browser() {
   };
 }
 
+const demoAndRecording = [
+  {id: 'demo', label: 'Guided demo · scripted captions'},
+  {id: 'clip:en', label: 'Accented English sample'},
+];
 const sources = {
   sources: [
-    {id: 'demo', label: 'Guided demo · scripted captions'},
-    {id: 'clip:en', label: 'Accented English sample'},
+    ...demoAndRecording,
     {id: 'pulse:mic', label: 'Microphone / input · Local microphone'},
   ],
 };
@@ -209,10 +212,10 @@ test('uses the active meeting options and resumes after a request error and a di
   assert.equal(nodes.source.value, 'pulse:mic');
   assert.equal(nodes.mode.value, 'hybrid');
   assert.equal(nodes.lock.value, 'vi');
-  assert.equal(nodes['retry-sources'].hidden, false);
-  client.click(nodes['retry-sources']);
+  assert.equal(nodes['refresh-sources'].hidden, false);
+  client.click(nodes['refresh-sources']);
   await client.respond(sources);
-  assert.equal(nodes['retry-sources'].hidden, true);
+  assert.equal(nodes['refresh-sources'].hidden, true);
 
   assert.equal(client.shortcut('2'), true);
   assert.deepEqual(calls.at(-1), {
@@ -239,6 +242,110 @@ test('uses the active meeting options and resumes after a request error and a di
   assert.equal(nodes.status.textContent, 'Listening');
   assert.equal(nodes.action.disabled, false);
   assert.equal(nodes.lock.value, 'vi');
+});
+
+test('can use the demo and a recording with a device warning and start with the recovered speaker monitor', async () => {
+  const client = browser();
+  const {nodes, calls} = client;
+  const warning = 'Audio devices unavailable. Check PulseAudio or PipeWire and pactl.';
+  const refresh = nodes['refresh-sources'];
+  await client.respond({sources: demoAndRecording, warning});
+  startStream(client, snapshot(0, 'idle'));
+  assert.match(nodes['source-note'].textContent, /Audio devices unavailable/);
+  assert.equal(refresh.hidden, false);
+  assert.equal(nodes.source.value, 'demo');
+  assert.equal(nodes.action.disabled, false);
+  client.change(nodes.source, 'clip:en');
+  client.click(nodes.action);
+  assert.equal(calls.at(-1).url, '/api/start');
+  assert.equal(calls.at(-1).body.source, 'clip:en');
+  await client.respond(snapshot(1, 'listening', {source: 'clip:en'}));
+  client.publish(snapshot(2, 'finished', {source: 'clip:en'}));
+
+  client.click(refresh);
+  assert.deepEqual(calls.at(-1), {url: '/api/sources', body: undefined});
+  assert.equal(refresh.disabled, true);
+  const monitor = {id: 'pulse:headset.monitor', label: 'Speaker monitor · Headset'};
+  await client.respond({sources: [...demoAndRecording, monitor], warning: null});
+  assert.doesNotMatch(nodes['source-note'].textContent, /Audio devices unavailable/);
+  assert.equal(nodes.source.value, 'clip:en');
+  assert.ok(nodes.source.options.some((option) => option.value === monitor.id));
+  client.change(nodes.source, monitor.id);
+  client.click(nodes.action);
+  assert.equal(calls.at(-1).url, '/api/start');
+  assert.equal(calls.at(-1).body.source, monitor.id);
+});
+
+test('finds a newly connected microphone after healthy discovery and preserves setup', async () => {
+  const client = browser();
+  const {nodes, calls} = client;
+  await client.respond({sources: demoAndRecording, warning: null});
+  startStream(client, snapshot(0, 'idle'));
+  client.change(nodes.source, 'clip:en');
+  const [, english, vietnamese] = nodes.allowed.children;
+  client.change(vietnamese, false);
+  client.change(english, true);
+  client.change(nodes.panes.children[0], false);
+  client.change(nodes.lock, 'en');
+  client.change(nodes.mode, 'hybrid');
+  client.change(nodes.device, 'cpu');
+  client.change(nodes.debug, true);
+
+  assert.equal(nodes['refresh-sources'].hidden, false);
+  client.click(nodes['refresh-sources']);
+  await client.respond(sources);
+  assert.equal(nodes.source.value, 'clip:en');
+  assert.ok(nodes.source.options.some((option) => option.value === 'pulse:mic'));
+  client.change(nodes.source, 'pulse:mic');
+  client.click(nodes.action);
+  assert.deepEqual(calls.at(-1), {
+    url: '/api/start',
+    body: {source: 'pulse:mic', allowed: ['it', 'en'], panes: ['en', 'vi'], lock: 'en',
+      mode: 'hybrid', device: 'cpu', debug: true},
+  });
+});
+
+test('uses the available source displayed after the selected microphone disappears during setup', async () => {
+  const client = browser();
+  const {nodes, calls} = client;
+  await client.respond(sources);
+  startStream(client, snapshot(0, 'idle'));
+  client.change(nodes.source, 'pulse:mic');
+  client.click(nodes['refresh-sources']);
+  await client.respond({sources: demoAndRecording, warning: null});
+  assert.equal(nodes.source.value, 'demo');
+  assert.ok(nodes.source.options.every((option) => option.value !== 'pulse:mic'));
+  assert.ok(calls.every(({url}) => url === '/api/sources'));
+  client.click(nodes.action);
+  assert.equal(calls.at(-1).url, '/api/start');
+  assert.equal(calls.at(-1).body.source, 'demo');
+});
+
+test('keeps the active source during an in-flight refresh and falls back after the meeting finishes', async () => {
+  const client = browser();
+  const {nodes, calls} = client;
+  await client.respond(sources);
+  startStream(client, snapshot(0, 'idle'));
+  client.change(nodes.source, 'pulse:mic');
+  client.click(nodes['refresh-sources']);
+
+  const paragraph = {lang: 'it', texts: {it: 'Grazie.', en: 'Thank you.'}};
+  const run = {source: 'pulse:mic', paragraphs: [paragraph]};
+  client.publish(snapshot(1, 'listening', run));
+  await client.respond({sources: demoAndRecording, warning: null});
+  assert.equal(nodes.source.value, 'pulse:mic');
+  assert.equal(nodes.source.disabled, true);
+  assert.equal(nodes.action.textContent, 'Stop meeting');
+
+  client.publish(snapshot(2, 'finished', {...run, export: 'meetings/demo-run/transcript.md'}));
+  assert.equal(nodes.source.value, 'demo');
+  assert.equal(nodes.export.hidden, false);
+  assert.deepEqual(client.captions('en'), [['Translated · IT', 'Thank you.', '']]);
+  assert.match(nodes['source-note'].textContent, /displayed captions used local speech recognition/);
+  assert.ok(calls.every(({url}) => url === '/api/sources'));
+  client.click(nodes.action);
+  assert.equal(calls.at(-1).url, '/api/start');
+  assert.equal(calls.at(-1).body.source, 'demo');
 });
 
 test('loads a saved real meeting on a fresh page and keeps its source clear when preparing the next meeting', async () => {

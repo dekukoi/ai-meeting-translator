@@ -25,7 +25,7 @@ const statusLabel = status.querySelector('span');
 const message = byId('message');
 const error = byId('error');
 const sourceNote = byId('source-note');
-const retrySources = byId('retry-sources');
+const refreshSources = byId('refresh-sources');
 const download = byId('export');
 const board = byId('board');
 
@@ -285,12 +285,18 @@ function render() {
   const previousDescription = previousSource === 'demo' ? 'The displayed captions came from the scripted demo.'
     : previousSource ? 'The displayed captions used local speech recognition and translation.' : '';
   setText(sourceNote, [previousDescription, sourceDescription, sourceError || sourceWarning].filter(Boolean).join(' '));
-  retrySources.hidden = !sourceError;
-  retrySources.disabled = findingSources;
+  refreshSources.hidden = active && !sourceError;
+  refreshSources.disabled = findingSources;
   download.hidden = !state?.export;
   if (state?.export) download.download = `${state.run}-transcript.md`;
 
   renderCaptions(options.panes);
+}
+
+function chooseAvailableSetupSource() {
+  if (sourcesLoaded && !activeStates.includes(state?.state) && !sources.some((item) => item.id === settings.source)) {
+    settings.source = sources[0]?.id ?? 'demo';
+  }
 }
 
 function receiveState(next, fresh = false) {
@@ -301,6 +307,7 @@ function receiveState(next, fresh = false) {
     settings = {...next.options, source: next.source};
   }
   state = next;
+  chooseAvailableSetupSource();
   render();
 }
 
@@ -321,9 +328,7 @@ async function findSources() {
     sourcesLoaded = true;
     sourceWarning = list.warning;
     sourceError = '';
-    if (!activeStates.includes(state?.state) && !sources.some((item) => item.id === settings.source)) {
-      settings.source = sources[0]?.id ?? 'demo';
-    }
+    chooseAvailableSetupSource();
   } catch {
     sourceError = 'Could not load audio sources.';
   } finally {
@@ -393,7 +398,7 @@ action.addEventListener('click', () => {
     request({action: 'start'}, {...settings, device: device.value, debug: debug.checked});
   }
 });
-retrySources.addEventListener('click', findSources);
+refreshSources.addEventListener('click', findSources);
 document.addEventListener('visibilitychange', scheduleObservation);
 window.addEventListener('scroll', scheduleObservation, {capture: true, passive: true});
 window.addEventListener('resize', scheduleObservation);

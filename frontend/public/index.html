@@ -13,7 +13,10 @@
     <div id="status" role="status"><i></i><span>Connecting</span></div></header>
   <main>
     <section class="controls" aria-label="Meeting settings">
-      <label>Audio source<select id="source"></select></label>
+      <div class="source-picker">
+        <label>Audio source<select id="source"></select></label>
+        <button id="refresh-sources" type="button" hidden>Refresh audio sources</button>
+      </div>
       <fieldset id="allowed"><legend>Spoken languages · up to two</legend>
         <label><input type="checkbox" value="it" checked>Italian</label>
         <label><input type="checkbox" value="en">English</label>
@@ -38,7 +41,7 @@
     <p id="message" role="status" hidden></p>
     <p id="error" role="alert" hidden></p>
     <div id="board" aria-label="Caption panes"></div>
-    <footer><div><span id="source-note"></span> <button id="retry-sources" hidden>Retry audio sources</button></div><a id="export" href="/api/transcript" download="meeting.md" hidden>Download transcript ↓</a></footer>
+    <footer><span id="source-note"></span><a id="export" href="/api/transcript" download="meeting.md" hidden>Download transcript ↓</a></footer>
   </main>
 </body>
 </html>
