@@ -120,12 +120,17 @@ def print_quality_report(row):
     wer_bar = 0.15 if row["expected"] == "en" else 0.20
     language_verdict = "pass" if row["language_correct"] else "miss"
     window_seconds = row["window_10s_seconds"]
-    if window_seconds <= 0.7:
-        window_verdict = "(meets benchmark, <= 0.7 s)"
-    elif window_seconds <= 1.0:
-        window_verdict = "(above target, > 0.7 s and <= 1.0 s). Measure live captions on the meeting laptop."
+    target_seconds = 0.7
+    hybrid_threshold_seconds = 1.0
+    if window_seconds <= target_seconds:
+        window_verdict = f"(meets benchmark, <= {target_seconds} s)"
+    elif window_seconds <= hybrid_threshold_seconds:
+        window_verdict = (
+            f"(above target, > {target_seconds} s and <= {hybrid_threshold_seconds} s). "
+            "Measure live captions on the meeting laptop."
+        )
     else:
-        window_verdict = "(over 1.0 s). Consider planning for Hybrid mode."
+        window_verdict = f"(over {hybrid_threshold_seconds} s). Consider planning for Hybrid mode."
     print(
         f"{row['clip']}\n"
         f"  WER {quality_rate(row['wer'], wer_bar, minimum=False)}\n"

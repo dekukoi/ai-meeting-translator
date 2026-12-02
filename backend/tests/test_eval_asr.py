@@ -19,6 +19,10 @@ VIETNAMESE = ("native-vietnamse.mp3", "native-vietnamse")
 ACCENTED_ENGLISH = ("english-with-vietnamese-accent.mp3", "english-with-vietnamese-accent")
 
 
+def read_events(run):
+    return [json.loads(line) for line in (run / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
 class AsrEvaluationTest(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
@@ -122,7 +126,7 @@ class AsrEvaluationTest(unittest.TestCase):
                 "real_time_factor", "window_10s_seconds", "gpu_memory_used_mib",
             ])
             self.assertEqual([row["term_recall"] for row in reader], ["0.8", "0.6", "0.8"])
-        events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
+        events = read_events(run)
         self.assertEqual(events[-1]["event"], "complete")
 
     def test_cli_reports_missing_and_empty_lists_as_unmeasured(self):
@@ -146,7 +150,7 @@ class AsrEvaluationTest(unittest.TestCase):
 
         self.assertEqual(status, 1)
         self.assertIn("Evaluation stopped:", errors)
-        events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
+        events = read_events(run)
         self.assertEqual(events[-1]["event"], "error")
 
     def test_cli_reports_window_verdicts_from_unrounded_recognition_times(self):
@@ -175,7 +179,7 @@ class AsrEvaluationTest(unittest.TestCase):
                 with (run / "results.csv").open(encoding="utf-8", newline="") as results:
                     self.assertEqual([float(row["window_10s_seconds"]) for row in csv.DictReader(results)],
                                      list(window_times))
-                events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
+                events = read_events(run)
                 self.assertEqual([event["window_10s_seconds"] for event in events if event["event"] == "result"],
                                  list(window_times))
 
@@ -205,7 +209,7 @@ class AsrEvaluationTest(unittest.TestCase):
         self.assertIn("Evaluation stopped: italian_audio.mp3 needs at least 10 seconds for the window benchmark", errors)
         self.assertNotIn("  10 s window", output)
         self.assertEqual((run / "results.csv").read_text(encoding="utf-8"), "")
-        events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
+        events = read_events(run)
         self.assertEqual([event["event"] for event in events], ["start", "input", "error"])
         self.assertEqual(events[-1]["clip"], ITALIAN[0])
 
