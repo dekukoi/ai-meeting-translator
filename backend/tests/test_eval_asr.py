@@ -31,17 +31,19 @@ class AsrEvaluationTest(unittest.TestCase):
         self.output = self.samples / "runs"
         self.responses = {}
 
-    def write_sample(self, clip, reference, *, errors, punctuated, terms, unrestricted, scores):
-        expected_words = [f"word{index}" for index in range(20)]
+    def write_sample(self, clip, reference, *, errors, punctuated, terms, unrestricted, scores, word_count=20):
+        expected_words = [f"word{index}" for index in range(word_count)]
         (self.samples / reference).write_text(" ".join(expected_words), encoding="utf-8")
         if terms is not None:
             (self.samples / clip).with_suffix(".terms.txt").write_text(
                 "".join(f"{expected_words[index]}\n" for index in terms), encoding="utf-8",
             )
-        observed_words = expected_words[:20 - errors] + ["substitute"] * errors
+        observed_words = expected_words[:word_count - errors] + ["substitute"] * errors
         segments = []
         for index in range(10):
-            text = " ".join(observed_words[index * 2:index * 2 + 2])
+            start = index * word_count // 10
+            end = (index + 1) * word_count // 10
+            text = " ".join(observed_words[start:end])
             if index < punctuated:
                 text += "."
             segments.append(SimpleNamespace(text=text, start=index, end=index + 1))
@@ -118,6 +120,13 @@ class AsrEvaluationTest(unittest.TestCase):
             "  10 s window ",
             output,
         )
+        self.assertTrue(output.endswith(
+            "Overall ASR quality: miss\n"
+            "  native-vietnamse.mp3: WER (miss)\n"
+            "  native-vietnamse.mp3: Terminal punctuation (miss)\n"
+            "  native-vietnamse.mp3: Domain-term recall (miss)\n"
+            "  native-vietnamse.mp3: Restricted language (miss)\n"
+        ), output)
         with (run / "results.csv").open(encoding="utf-8", newline="") as results:
             reader = csv.DictReader(results)
             self.assertEqual(reader.fieldnames, [
@@ -129,29 +138,97 @@ class AsrEvaluationTest(unittest.TestCase):
         events = read_events(run)
         self.assertEqual(events[-1]["event"], "complete")
 
-    def test_cli_reports_missing_and_empty_lists_as_unmeasured(self):
+    def test_cli_overall_miss_when_only_one_quality_criterion_misses(self):
+        self.write_sample(*ITALIAN, errors=0, punctuated=10, terms=[0],
+                          unrestricted="it", scores={"it": .9, "vi": .1})
+        self.write_sample(*ACCENTED_ENGLISH, errors=0, punctuated=10, terms=[0],
+                          unrestricted="en", scores={"en": .9, "vi": .1})
+        passing_vietnamese = dict(errors=0, punctuated=10, terms=[0],
+                                  unrestricted="vi", scores={"vi": .9, "it": .1})
+        cases = (
+            ("WER", {"errors": 5}),
+            ("Terminal punctuation", {"punctuated": 8}),
+            ("Domain-term recall", {"errors": 1, "terms": [19]}),
+            ("Restricted language", {"unrestricted": "it", "scores": {"it": .9, "vi": .1}}),
+        )
+        for index, (criterion, overrides) in enumerate(cases):
+            with self.subTest(criterion=criterion):
+                self.output = self.samples / f"runs-{index}"
+                self.write_sample(*VIETNAMESE, **(passing_vietnamese | overrides))
+
+                status, output, errors, _ = self.run_evaluator()
+
+                self.assertEqual(status, 0, errors)
+                self.assertTrue(output.endswith(
+                    f"Overall ASR quality: miss\n  {VIETNAMESE[0]}: {criterion} (miss)\n"
+                ), output)
+
+    def test_cli_overall_miss_includes_missing_lists_and_a_wer_miss_rounded_to_the_bar(self):
         self.write_sample(*ITALIAN, errors=0, punctuated=10, terms=None,
                           unrestricted="it", scores={"it": .9, "vi": .1})
         self.write_sample(*VIETNAMESE, errors=0, punctuated=10, terms=[],
                           unrestricted="vi", scores={"vi": .9, "it": .1})
-        self.write_sample(*ACCENTED_ENGLISH, errors=4, punctuated=10, terms=[0],
-                          unrestricted="en", scores={"en": .9, "vi": .1})
+        self.write_sample(*ACCENTED_ENGLISH, errors=20, punctuated=10, terms=[0],
+                          unrestricted="en", scores={"en": .9, "vi": .1}, word_count=133)
 
         status, output, errors, run = self.run_evaluator()
 
         self.assertEqual(status, 0, errors)
         self.assertEqual(output.count("Domain-term recall unmeasured (>= 80%)"), 2)
-        self.assertIn("WER 20.0% (miss, <= 15%)", output)
+        self.assertIn("WER 15.0% (miss, <= 15%)", output)
+        self.assertTrue(output.endswith(
+            "Overall ASR quality: miss\n"
+            "  italian_audio.mp3: Domain-term recall (unmeasured)\n"
+            "  native-vietnamse.mp3: Domain-term recall (unmeasured)\n"
+            "  english-with-vietnamese-accent.mp3: WER (miss)\n"
+        ), output)
         with (run / "results.csv").open(encoding="utf-8", newline="") as results:
             self.assertEqual([row["term_recall"] for row in csv.DictReader(results)], ["", "", "1.0"])
 
-    def test_cli_reports_execution_errors_with_failure_status(self):
-        status, _, errors, run = self.run_evaluator()
+    def test_cli_overall_unmeasured_when_remaining_quality_checks_pass(self):
+        self.write_timing_samples()
+        self.write_sample(*ITALIAN, errors=0, punctuated=10, terms=[0],
+                          unrestricted="it", scores={"it": .9, "vi": .1})
+
+        status, output, errors, _ = self.run_evaluator()
+
+        self.assertEqual(status, 0, errors)
+        self.assertTrue(output.endswith(
+            "Overall ASR quality: unmeasured\n"
+            "  native-vietnamse.mp3: Domain-term recall (unmeasured)\n"
+            "  english-with-vietnamese-accent.mp3: Domain-term recall (unmeasured)\n"
+        ), output)
+
+    def test_cli_overall_pass_after_all_clips_despite_slow_window(self):
+        for sample, language, other, errors in ((ITALIAN, "it", "vi", 4), (VIETNAMESE, "vi", "it", 4),
+                                                (ACCENTED_ENGLISH, "en", "vi", 3)):
+            self.write_sample(*sample, errors=errors, punctuated=9, terms=[0, 1, 2, 3, 19],
+                              unrestricted=language, scores={language: .9, other: .1})
+
+        status, output, errors, _ = self.run_evaluator(window_times=(0.5, 0.8, 1.5))
+
+        self.assertEqual(status, 0, errors)
+        self.assertEqual(output.count("Overall ASR quality:"), 1)
+        self.assertTrue(output.endswith(
+            "  10 s window 1.50 s (over 1.0 s). Consider planning for Hybrid mode.\n"
+            "Overall ASR quality: pass\n"
+        ), output)
+
+    def test_cli_reports_execution_errors_after_a_clip_without_an_overall_verdict(self):
+        self.write_sample(*ITALIAN, errors=0, punctuated=10, terms=[0],
+                          unrestricted="it", scores={"it": .9, "vi": .1})
+
+        status, output, errors, run = self.run_evaluator()
 
         self.assertEqual(status, 1)
         self.assertIn("Evaluation stopped:", errors)
+        self.assertNotIn("Overall ASR quality:", output)
+        with (run / "results.csv").open(encoding="utf-8", newline="") as results:
+            self.assertEqual([row["clip"] for row in csv.DictReader(results)], [ITALIAN[0]])
         events = read_events(run)
-        self.assertEqual(events[-1]["event"], "error")
+        self.assertEqual([event["event"] for event in events if event["event"] != "segment"],
+                         ["start", "input", "language_choice", "result", "error"])
+        self.assertEqual(events[-1]["clip"], VIETNAMESE[0])
 
     def test_cli_reports_window_verdicts_from_unrounded_recognition_times(self):
         self.write_timing_samples()

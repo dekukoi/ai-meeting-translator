@@ -107,18 +107,28 @@ def evaluate(model, audio, reference, audio_path, expected, allowed, emit, debug
     }
 
 
-def quality_rate(rate, threshold, *, minimum):
+def rate_check(rate, threshold, *, minimum):
     bar = f"{'>=' if minimum else '<='} {threshold:.0%}"
     if rate is None:
-        return f"unmeasured ({bar})"
+        return f"unmeasured ({bar})", "unmeasured"
     meets_bar = rate >= threshold if minimum else rate <= threshold
     verdict = "pass" if meets_bar else "miss"
-    return f"{rate:.1%} ({verdict}, {bar})"
+    return f"{rate:.1%} ({verdict}, {bar})", verdict
 
 
-def print_quality_report(row):
+def quality_checks(row):
     wer_bar = 0.15 if row["expected"] == "en" else 0.20
     language_verdict = "pass" if row["language_correct"] else "miss"
+    return (
+        ("WER", *rate_check(row["wer"], wer_bar, minimum=False)),
+        ("Terminal punctuation", *rate_check(row["terminal_punctuation_rate"], 0.90, minimum=True)),
+        ("Domain-term recall", *rate_check(row["term_recall"], 0.80, minimum=True)),
+        ("Restricted language", f"{row['selected']} ({language_verdict}, expected {row['expected']})",
+         language_verdict),
+    )
+
+
+def print_quality_report(row, checks):
     window_seconds = row["window_10s_seconds"]
     target_seconds = 0.7
     hybrid_threshold_seconds = 1.0
@@ -131,14 +141,10 @@ def print_quality_report(row):
         )
     else:
         window_verdict = f"(over {hybrid_threshold_seconds} s). Consider planning for Hybrid mode."
-    print(
-        f"{row['clip']}\n"
-        f"  WER {quality_rate(row['wer'], wer_bar, minimum=False)}\n"
-        f"  Terminal punctuation {quality_rate(row['terminal_punctuation_rate'], 0.90, minimum=True)}\n"
-        f"  Domain-term recall {quality_rate(row['term_recall'], 0.80, minimum=True)}\n"
-        f"  Restricted language {row['selected']} ({language_verdict}, expected {row['expected']})\n"
-        f"  10 s window {window_seconds:.2f} s {window_verdict}"
-    )
+    lines = [row["clip"]]
+    lines.extend(f"  {criterion} {detail}" for criterion, detail, _ in checks)
+    lines.append(f"  10 s window {window_seconds:.2f} s {window_verdict}")
+    print("\n".join(lines))
 
 
 def main():
@@ -171,6 +177,7 @@ def main():
         print("Measure GPU timing separately on the meeting laptop.")
     print("Measure end-to-end delay from speech to the first correct visible English caption "
           "during a live call on the meeting laptop.")
+    quality_issues = []
     with (output / "events.jsonl").open("x", encoding="utf-8") as log:
         def emit(event, **fields):
             record = {"time": datetime.now(timezone.utc).isoformat(), "run": run_id,
@@ -201,12 +208,24 @@ def main():
                     writer.writerow(row)
                     results.flush()
                     emit("result", **row)
-                    print_quality_report(row)
+                    checks = quality_checks(row)
+                    print_quality_report(row, checks)
+                    quality_issues.extend((clip, criterion, verdict) for criterion, _, verdict in checks
+                                          if verdict != "pass")
             emit("complete")
         except Exception as error:
             emit("error", clip=current_clip, detail=str(error))
             print(f"Evaluation stopped: {error}", file=sys.stderr)
             return 1
+    if any(verdict == "miss" for _, _, verdict in quality_issues):
+        overall_verdict = "miss"
+    elif quality_issues:
+        overall_verdict = "unmeasured"
+    else:
+        overall_verdict = "pass"
+    print(f"Overall ASR quality: {overall_verdict}")
+    for clip, criterion, verdict in quality_issues:
+        print(f"  {clip}: {criterion} ({verdict})")
     return 0
 
 
