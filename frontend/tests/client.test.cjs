@@ -329,7 +329,7 @@ test('keeps the active source during an in-flight refresh and falls back after t
   client.change(nodes.source, 'pulse:mic');
   client.click(nodes['refresh-sources']);
 
-  const paragraph = {lang: 'it', texts: {it: 'Grazie.', en: 'Thank you.'}};
+  const paragraph = {lang: 'it', start: 0, texts: {it: 'Grazie.', en: 'Thank you.'}};
   const run = {source: 'pulse:mic', paragraphs: [paragraph]};
   client.publish(snapshot(1, 'listening', run));
   await client.respond({sources: demoAndRecording, warning: null});
