@@ -43,7 +43,7 @@ class AsrEvaluationTest(unittest.TestCase):
             segments.append(SimpleNamespace(text=text, start=index, end=index + 1))
         self.responses[clip] = (unrestricted, scores, segments)
 
-    def run_evaluator(self):
+    def run_evaluator(self, *, window_times=(0.5, 0.5, 0.5), audio_samples=160000):
         class WhisperModel:
             def __init__(model, *args, **kwargs):
                 pass
@@ -58,10 +58,12 @@ class AsrEvaluationTest(unittest.TestCase):
         whisper = ModuleType("faster_whisper")
         whisper.WhisperModel = WhisperModel
         audio = ModuleType("faster_whisper.audio")
-        audio.decode_audio = lambda path: [Path(path).name] * 160000
+        audio.decode_audio = lambda path: [Path(path).name] * audio_samples
         args = ["eval_asr.py", str(self.samples), "--device", "cpu", "--output", str(self.output)]
         output, errors = StringIO(), StringIO()
+        readings = [reading for window_time in window_times for reading in (0.0, 2.0, 0.0, window_time)]
         with patch.dict(sys.modules, {"faster_whisper": whisper, "faster_whisper.audio": audio}), \
+                patch.object(eval_asr, "perf_counter", side_effect=readings), \
                 patch.object(sys, "argv", args), redirect_stdout(output), redirect_stderr(errors):
             status = eval_asr.main()
         run = next(self.output.iterdir())
@@ -139,6 +141,62 @@ class AsrEvaluationTest(unittest.TestCase):
         self.assertIn("Evaluation stopped:", errors)
         events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
         self.assertEqual(events[-1]["event"], "error")
+
+    def test_cli_reports_window_verdicts_from_unrounded_recognition_times(self):
+        for (clip, reference), language in ((ITALIAN, "it"), (VIETNAMESE, "vi"), (ACCENTED_ENGLISH, "en")):
+            self.write_sample(clip, reference, errors=0, punctuated=10, terms=None,
+                              unrestricted=language, scores={"it": .3, "vi": .3, "en": .4})
+
+        cases = (
+            ((0.7, 1.0, 1.0001), (
+                "0.70 s (meets benchmark, <= 0.7 s)",
+                "1.00 s (above target, > 0.7 s and <= 1.0 s). Measure live captions on the meeting laptop.",
+                "1.00 s (over 1.0 s). Consider planning for Hybrid mode.",
+            )),
+            ((0.6999, 0.7001, 0.85), (
+                "0.70 s (meets benchmark, <= 0.7 s)",
+                "0.70 s (above target, > 0.7 s and <= 1.0 s). Measure live captions on the meeting laptop.",
+                "0.85 s (above target, > 0.7 s and <= 1.0 s). Measure live captions on the meeting laptop.",
+            )),
+        )
+        for window_times, verdicts in cases:
+            with self.subTest(window_times=window_times):
+                self.output = self.samples / f"runs-{window_times[0]}"
+                status, output, errors, run = self.run_evaluator(window_times=window_times)
+
+                self.assertEqual(status, 0, errors)
+                self.assertEqual(re.findall(r"^(\S+\.mp3)\n(?:  .*\n){4}  10 s window (.+)$", output, re.M),
+                                 list(zip((ITALIAN[0], VIETNAMESE[0], ACCENTED_ENGLISH[0]), verdicts)))
+                with (run / "results.csv").open(encoding="utf-8", newline="") as results:
+                    self.assertEqual([float(row["window_10s_seconds"]) for row in csv.DictReader(results)],
+                                     list(window_times))
+                events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
+                self.assertEqual([event["window_10s_seconds"] for event in events if event["event"] == "result"],
+                                 list(window_times))
+
+    def test_cli_identifies_cpu_timings_and_directs_gpu_measurement_to_meeting_laptop(self):
+        for (clip, reference), language in ((ITALIAN, "it"), (VIETNAMESE, "vi"), (ACCENTED_ENGLISH, "en")):
+            self.write_sample(clip, reference, errors=0, punctuated=10, terms=None,
+                              unrestricted=language, scores={"it": .3, "vi": .3, "en": .4})
+
+        status, output, errors, _ = self.run_evaluator()
+
+        self.assertEqual(status, 0, errors)
+        self.assertIn("CPU window timings apply to this run. Measure GPU timing on the meeting laptop.", output)
+
+    def test_cli_requires_a_full_ten_second_recording_for_timing(self):
+        self.write_sample(*ITALIAN, errors=0, punctuated=10, terms=None,
+                          unrestricted="it", scores={"it": .9, "vi": .1})
+
+        status, output, errors, run = self.run_evaluator(audio_samples=159999)
+
+        self.assertEqual(status, 1)
+        self.assertIn("Evaluation stopped: italian_audio.mp3 needs at least 10 seconds for the window benchmark", errors)
+        self.assertNotIn("  10 s window", output)
+        self.assertEqual((run / "results.csv").read_text(encoding="utf-8"), "")
+        events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([event["event"] for event in events], ["start", "input", "error"])
+        self.assertEqual(events[-1]["clip"], ITALIAN[0])
 
     def test_bundled_lists_use_verbatim_phrases_from_their_references(self):
         samples = ROOT / "ai-translator-sample-audio"

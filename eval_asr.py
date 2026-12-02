@@ -119,13 +119,20 @@ def quality_rate(rate, threshold, *, minimum):
 def print_quality_report(row):
     wer_bar = 0.15 if row["expected"] == "en" else 0.20
     language_verdict = "pass" if row["language_correct"] else "miss"
+    window_seconds = row["window_10s_seconds"]
+    if window_seconds <= 0.7:
+        window_verdict = "(meets benchmark, <= 0.7 s)"
+    elif window_seconds <= 1.0:
+        window_verdict = "(above target, > 0.7 s and <= 1.0 s). Measure live captions on the meeting laptop."
+    else:
+        window_verdict = "(over 1.0 s). Consider planning for Hybrid mode."
     print(
         f"{row['clip']}\n"
         f"  WER {quality_rate(row['wer'], wer_bar, minimum=False)}\n"
         f"  Terminal punctuation {quality_rate(row['terminal_punctuation_rate'], 0.90, minimum=True)}\n"
         f"  Domain-term recall {quality_rate(row['term_recall'], 0.80, minimum=True)}\n"
         f"  Restricted language {row['selected']} ({language_verdict}, expected {row['expected']})\n"
-        f"  10 s window {row['window_10s_seconds']:.2f} s"
+        f"  10 s window {window_seconds:.2f} s {window_verdict}"
     )
 
 
@@ -153,6 +160,8 @@ def main():
     output = args.output / run_id
     output.mkdir(parents=True)
     print(f"Run directory: {output}")
+    if args.device == "cpu":
+        print("CPU window timings apply to this run. Measure GPU timing on the meeting laptop.")
     with (output / "events.jsonl").open("x", encoding="utf-8") as log:
         def emit(event, **fields):
             record = {"time": datetime.now(timezone.utc).isoformat(), "run": run_id,
