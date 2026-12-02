@@ -43,7 +43,13 @@ class AsrEvaluationTest(unittest.TestCase):
             segments.append(SimpleNamespace(text=text, start=index, end=index + 1))
         self.responses[clip] = (unrestricted, scores, segments)
 
-    def run_evaluator(self, *, window_times=(0.5, 0.5, 0.5), audio_samples=160000):
+    def write_timing_samples(self):
+        for sample, language, other in ((ITALIAN, "it", "vi"), (VIETNAMESE, "vi", "it"),
+                                        (ACCENTED_ENGLISH, "en", "vi")):
+            self.write_sample(*sample, errors=0, punctuated=10, terms=None,
+                              unrestricted=language, scores={language: .9, other: .1})
+
+    def run_evaluator(self, *, window_times=(0.5, 0.5, 0.5), audio_samples=160000, device="cpu"):
         class WhisperModel:
             def __init__(model, *args, **kwargs):
                 pass
@@ -59,11 +65,12 @@ class AsrEvaluationTest(unittest.TestCase):
         whisper.WhisperModel = WhisperModel
         audio = ModuleType("faster_whisper.audio")
         audio.decode_audio = lambda path: [Path(path).name] * audio_samples
-        args = ["eval_asr.py", str(self.samples), "--device", "cpu", "--output", str(self.output)]
+        args = ["eval_asr.py", str(self.samples), "--device", device, "--output", str(self.output)]
         output, errors = StringIO(), StringIO()
         readings = [reading for window_time in window_times for reading in (0.0, 2.0, 0.0, window_time)]
         with patch.dict(sys.modules, {"faster_whisper": whisper, "faster_whisper.audio": audio}), \
                 patch.object(eval_asr, "perf_counter", side_effect=readings), \
+                patch.object(eval_asr.subprocess, "run", return_value=SimpleNamespace(stdout="256\n")), \
                 patch.object(sys, "argv", args), redirect_stdout(output), redirect_stderr(errors):
             status = eval_asr.main()
         run = next(self.output.iterdir())
@@ -143,9 +150,7 @@ class AsrEvaluationTest(unittest.TestCase):
         self.assertEqual(events[-1]["event"], "error")
 
     def test_cli_reports_window_verdicts_from_unrounded_recognition_times(self):
-        for (clip, reference), language in ((ITALIAN, "it"), (VIETNAMESE, "vi"), (ACCENTED_ENGLISH, "en")):
-            self.write_sample(clip, reference, errors=0, punctuated=10, terms=None,
-                              unrestricted=language, scores={"it": .3, "vi": .3, "en": .4})
+        self.write_timing_samples()
 
         cases = (
             ((0.7, 1.0, 1.0001), (
@@ -165,7 +170,7 @@ class AsrEvaluationTest(unittest.TestCase):
                 status, output, errors, run = self.run_evaluator(window_times=window_times)
 
                 self.assertEqual(status, 0, errors)
-                self.assertEqual(re.findall(r"^(\S+\.mp3)\n(?:  .*\n){4}  10 s window (.+)$", output, re.M),
+                self.assertEqual(re.findall(r"^(\S+\.mp3)\n(?:  .*\n)*  10 s window (.+)$", output, re.M),
                                  list(zip((ITALIAN[0], VIETNAMESE[0], ACCENTED_ENGLISH[0]), verdicts)))
                 with (run / "results.csv").open(encoding="utf-8", newline="") as results:
                     self.assertEqual([float(row["window_10s_seconds"]) for row in csv.DictReader(results)],
@@ -174,15 +179,21 @@ class AsrEvaluationTest(unittest.TestCase):
                 self.assertEqual([event["window_10s_seconds"] for event in events if event["event"] == "result"],
                                  list(window_times))
 
-    def test_cli_identifies_cpu_timings_and_directs_gpu_measurement_to_meeting_laptop(self):
-        for (clip, reference), language in ((ITALIAN, "it"), (VIETNAMESE, "vi"), (ACCENTED_ENGLISH, "en")):
-            self.write_sample(clip, reference, errors=0, punctuated=10, terms=None,
-                              unrestricted=language, scores={"it": .3, "vi": .3, "en": .4})
+    def test_cli_identifies_device_and_explains_how_to_measure_live_caption_delay(self):
+        self.write_timing_samples()
+        gpu_reminder = "Measure GPU timing separately on the meeting laptop."
+        for device, label, gpu_memory in (("cpu", "CPU", ""), ("cuda", "CUDA GPU", "256")):
+            with self.subTest(device=device):
+                self.output = self.samples / f"runs-{device}"
+                status, output, errors, run = self.run_evaluator(device=device)
 
-        status, output, errors, _ = self.run_evaluator()
-
-        self.assertEqual(status, 0, errors)
-        self.assertIn("CPU window timings apply to this run. Measure GPU timing on the meeting laptop.", output)
+                self.assertEqual(status, 0, errors)
+                self.assertIn(f"The 10 s window benchmark measures ASR time on the {label}.", output)
+                self.assertIn("Measure end-to-end delay from speech to the first correct visible English caption "
+                              "during a live call on the meeting laptop.", output)
+                self.assertEqual(gpu_reminder in output, device == "cpu")
+                with (run / "results.csv").open(encoding="utf-8", newline="") as results:
+                    self.assertEqual([row["gpu_memory_used_mib"] for row in csv.DictReader(results)], [gpu_memory] * 3)
 
     def test_cli_requires_a_full_ten_second_recording_for_timing(self):
         self.write_sample(*ITALIAN, errors=0, punctuated=10, terms=None,

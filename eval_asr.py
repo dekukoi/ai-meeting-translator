@@ -160,8 +160,12 @@ def main():
     output = args.output / run_id
     output.mkdir(parents=True)
     print(f"Run directory: {output}")
+    device_label = "CUDA GPU" if args.device == "cuda" else "CPU"
+    print(f"The 10 s window benchmark measures ASR time on the {device_label}.")
     if args.device == "cpu":
-        print("CPU window timings apply to this run. Measure GPU timing on the meeting laptop.")
+        print("Measure GPU timing separately on the meeting laptop.")
+    print("Measure end-to-end delay from speech to the first correct visible English caption "
+          "during a live call on the meeting laptop.")
     with (output / "events.jsonl").open("x", encoding="utf-8") as log:
         def emit(event, **fields):
             record = {"time": datetime.now(timezone.utc).isoformat(), "run": run_id,
