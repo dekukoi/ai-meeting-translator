@@ -1,0 +1,46 @@
+# Dependencies
+node_modules/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE folders
+.vscode/
+.idea/
+
+# Build outputs
+build/
+dist/
+out/
+coverage/
+eval_out/
+*.log
+
+# Local inference assets and meeting output
+/models/
+/meetings/
+
+# Private recordings, reference material and project notes
+/ai-translator-sample-audio/
+/.scratch/
+/claude-docs/
+/docs/
+/GLOSSARY.md
+
+# Local agent configuration and tooling
+/AGENTS.md
+/CLAUDE.md
+/.agents/
+/.codex/
+/.aws/
+/herdr-agent-board/
