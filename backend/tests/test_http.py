@@ -71,14 +71,19 @@ class HttpContractTests(MeetingTestCase):
         return json.loads(data[6:])
 
     def test_page_and_meeting_contract_through_start_reconnect_stop_and_download(self):
-        for path, content_type in [("/", b"text/html"), ("/app.js", b"text/javascript"), ("/app.css", b"text/css")]:
+        for path, content_type in [("/", b"text/html"), ("/app.js", b"text/javascript"), ("/app.css", b"text/css"),
+                                   ("/docs/model-setup.md", b"text/plain")]:
             with self.subTest(path=path):
                 status, headers, data = self.request(path)
                 self.assertEqual(status, 200)
                 self.assertIn(b"content-type: " + content_type, headers)
                 self.assertTrue(data)
 
-        self.assertEqual(self.json_response("/api/sources"), {"sources": self.sources, "warning": None})
+        with patch("backend.app.engines.check_models", side_effect=ValueError("Missing local asset")):
+            self.assertEqual(self.json_response("/api/sources"), {
+                "sources": self.sources, "warning": None, "model_setup_issue": "model-files",
+                "default_input": None, "default_output": None,
+            })
         idle = self.json_response("/api/state")
         self.assertEqual(idle["state"], "idle")
         self.assertEqual(self.event_state(), idle)
@@ -115,6 +120,26 @@ class HttpContractTests(MeetingTestCase):
         self.assertIn(b"content-type: text/markdown", headers)
         self.assertIn(b"en(vi 1000 final)", data)
         self.assertNotIn(b"draft", data)
+
+    def test_start_response_identifies_its_run_even_if_another_run_has_started(self):
+        start = self.meeting.start
+        runs = []
+
+        def start_and_replace(*args):
+            accepted = start(*args)
+            run = self.meeting.snapshot()["run"]
+            self.meeting.stop(run)
+            self.capture.close()
+            self.terminal()
+            runs.append(run)
+            start(*args)
+            return accepted
+
+        options = {"allowed": ["it", "vi"], "panes": ["en"], "lock": None, "mode": "live"}
+        with patch.object(self.meeting, "start", side_effect=start_and_replace):
+            response = self.json_response("/api/start", {"source": "clip:it", **options})
+        self.assertEqual(response["run"], runs[0])
+        self.assertNotEqual(response["run"], self.event_state()["run"])
 
     def test_debug_caption_observations_validate_publications_and_survive_stop(self):
         run = self.start(debug=True)["run"]

@@ -34,7 +34,8 @@ eval_out/
 /ai-translator-sample-audio/
 /.scratch/
 /claude-docs/
-/docs/
+/docs/*
+!/docs/model-setup.md
 /GLOSSARY.md
 
 # Local agent configuration and tooling

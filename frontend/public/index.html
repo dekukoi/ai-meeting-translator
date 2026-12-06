@@ -9,39 +9,85 @@
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <header><span class="mark" aria-hidden="true">≋</span><h1>Meeting translator</h1>
-    <div id="status" role="status"><i></i><span>Connecting</span></div></header>
+  <header class="page-header">
+    <div class="meeting-title">
+      <span class="mark" aria-hidden="true">≋</span>
+      <div><h1>Meeting translator</h1><p class="hint" id="active-source" hidden></p></div>
+      <div id="status" role="status"><i></i><span>Connecting</span></div>
+    </div>
+    <div class="meeting-actions">
+      <button id="open-setup" type="button" aria-expanded="true" aria-controls="meeting-setup">Setup</button>
+      <button id="open-caption-settings" type="button" aria-expanded="false" aria-controls="caption-settings">Caption settings</button>
+      <button id="stop" type="button" hidden>Stop meeting</button>
+    </div>
+  </header>
   <main>
-    <section class="controls" aria-label="Meeting settings">
-      <div class="source-picker">
-        <label>Audio source<select id="source"></select></label>
-        <button id="refresh-sources" type="button" hidden>Refresh audio sources</button>
+    <section id="meeting-setup" class="setup" aria-labelledby="setup-heading">
+      <h2 id="setup-heading">Meeting setup</h2>
+      <div class="audio-fields">
+        <div class="source-picker">
+          <label for="source">Audio source</label>
+          <select id="source" aria-describedby="source-note" disabled>
+            <option value="desktop">Desktop Audio</option>
+          </select>
+          <button class="text-button" id="refresh-sources" type="button" hidden>Refresh audio sources</button>
+          <p class="hint" id="source-note">Loading audio sources…</p>
+        </div>
+        <div id="audio-device-field" hidden>
+          <label id="audio-device-label" for="audio-device">Output device</label>
+          <select id="audio-device" aria-describedby="audio-device-note" disabled></select>
+          <p class="hint" id="audio-device-note" role="status"></p>
+        </div>
       </div>
-      <fieldset id="allowed"><legend>Spoken languages · up to two</legend>
-        <label><input type="checkbox" value="it" checked>Italian</label>
-        <label><input type="checkbox" value="en">English</label>
-        <label><input type="checkbox" value="vi" checked>Vietnamese</label>
+      <div id="model-setup" class="setup-notice" hidden>
+        <p id="model-issue" role="status"></p>
+        <a href="/docs/model-setup.md" target="_blank" rel="noopener">Open model setup guide</a>
+        <button class="text-button" id="use-demo" type="button">Switch to guided demo</button>
+      </div>
+      <fieldset><legend>Meeting languages</legend>
+        <div class="language-fields">
+          <label>Other speaker’s language<select id="other-language" aria-describedby="languages-note"></select></label>
+          <label>Shared language<select id="shared-language" aria-describedby="languages-note"></select></label>
+          <label>My language<select id="my-language" aria-describedby="languages-note"></select></label>
+        </div>
+        <p class="hint" id="languages-note">The speakers’ languages guide recognition. The shared language appears in the blue pane.</p>
       </fieldset>
-      <label>Language lock<select id="lock"><option value="">Automatic</option></select></label>
-      <button id="action" disabled>Start meeting</button>
+      <details>
+        <summary>Advanced setup</summary>
+        <div class="settings">
+          <label>Recognition device<select id="device"><option value="cuda">NVIDIA GPU</option><option value="cpu">CPU</option></select></label>
+        </div>
+      </details>
+      <div class="setup-actions">
+        <button id="action" type="button" aria-describedby="source-note model-issue logging-note" disabled>Start meeting</button>
+        <p id="logging-note" class="hint">Caption text is logged locally for evaluation.</p>
+      </div>
     </section>
-    <section class="toolbar" aria-label="Caption settings">
-      <fieldset id="panes"><legend>Caption panes</legend>
-        <label><input type="checkbox" value="it" checked>Italiano</label>
-        <span lang="en">English</span>
-        <label><input type="checkbox" value="vi" checked>Tiếng Việt</label>
-      </fieldset>
-      <label>Translation<select id="mode"><option value="live">Live drafts</option><option value="hybrid">On chunk completion</option></select></label>
-      <details><summary>Settings</summary><div class="settings">
-        <label>Recognition device<select id="device"><option value="cuda">NVIDIA GPU</option><option value="cpu">CPU</option></select></label>
-        <label><input id="debug" type="checkbox">Log caption text for evaluation</label>
-        <p>Language lock shortcuts: Alt+1 and Alt+2 select a spoken language. Alt+0 restores automatic detection.</p>
-      </div></details>
+    <section id="caption-settings" class="caption-settings" aria-labelledby="caption-settings-heading" hidden>
+      <h2 id="caption-settings-heading">Caption settings</h2>
+      <div class="settings">
+        <label>When to translate
+          <select id="mode" aria-describedby="timing-note"><option value="live">While people speak</option><option value="hybrid">After each speech chunk</option></select>
+          <span id="timing-note" class="hint">Draft translations may change as people speak.</span>
+        </label>
+        <label>Language lock
+          <select id="lock" aria-describedby="lock-note"><option value="">Automatic (Alt+0)</option></select>
+          <span id="lock-note" class="hint">Lock to a spoken language to reprocess the current speech chunk.</span>
+        </label>
+      </div>
     </section>
-    <p id="message" role="status" hidden></p>
-    <p id="error" role="alert" hidden></p>
-    <div id="board" aria-label="Caption panes"></div>
-    <footer><span id="source-note"></span><a id="export" href="/api/transcript" download="meeting.md" hidden>Download transcript ↓</a></footer>
+    <section class="workspace" aria-labelledby="captions-heading">
+      <div class="workspace-header">
+        <h2 id="captions-heading">Captions</h2>
+        <a id="export" href="/api/transcript" download="meeting.md" hidden>Download transcript</a>
+      </div>
+      <p id="message" role="status" hidden></p>
+      <p id="error" role="alert" hidden></p>
+      <div id="empty-board" class="empty-board">
+        <div><h3>No captions yet</h3><p id="empty-hint">Start the guided demo to see Italian, English, and Vietnamese captions.</p></div>
+      </div>
+      <div id="board" aria-label="Caption panes" hidden></div>
+    </section>
   </main>
 </body>
 </html>

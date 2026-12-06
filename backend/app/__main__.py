@@ -4,14 +4,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from urllib.parse import urlsplit
 
-from .audio import sources
+from .audio import AUTO_INPUT, AUTO_OUTPUT, sources
 from .captions import Options
-from .engines import ROOT
+from .engines import ROOT, model_setup_issue
 from .meeting import Meeting
 
-ASSETS = {"/": ("index.html", "text/html; charset=utf-8"),
-          "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-          "/app.css": ("app.css", "text/css; charset=utf-8")}
+ASSETS = {"/": ("frontend/public/index.html", "text/html; charset=utf-8"),
+          "/app.js": ("frontend/public/app.js", "text/javascript; charset=utf-8"),
+          "/app.css": ("frontend/public/app.css", "text/css; charset=utf-8"),
+          "/docs/model-setup.md": ("docs/model-setup.md", "text/plain; charset=utf-8")}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -38,10 +39,12 @@ class Handler(BaseHTTPRequestHandler):
         meeting = self.server.meeting
         if path in ASSETS:
             file, mime = ASSETS[path]
-            return self._send(200, (ROOT / "frontend" / "public" / file).read_bytes(), mime)
+            return self._send(200, (ROOT / file).read_bytes(), mime)
         if path == "/api/sources":
             items, warning = sources()
-            return self._json(200, {"sources": items, "warning": warning})
+            defaults = {item["id"]: item["target"] for item in items if "target" in item}
+            return self._json(200, {"sources": items, "warning": warning, "model_setup_issue": model_setup_issue(),
+                                    "default_input": defaults.get(AUTO_INPUT), "default_output": defaults.get(AUTO_OUTPUT)})
         if path == "/api/state":
             return self._json(200, meeting.snapshot())
         if path == "/api/transcript":
@@ -86,7 +89,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Select an available audio source")
                 if device not in ("cuda", "cpu") or not isinstance(debug, bool):
                     raise ValueError("Invalid device or debug setting")
-                meeting.start(source, Options.parse(data), device, debug)
+                return self._json(200, meeting.start(source, Options.parse(data), device, debug))
             elif self.path == "/api/config":
                 meeting.configure(Options.parse(data), data.get("run"))
             elif self.path == "/api/stop":

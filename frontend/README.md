@@ -1,14 +1,20 @@
-# Frontend
+# Meeting page
 
-The Python server serves `public/index.html`, `public/app.js`, and `public/app.css`. Run `python3 -m backend.app` from the repository root and open `http://127.0.0.1:8765` in a browser. The page loads its audio sources and connects to the server's caption stream.
+Run `python3 -m backend.app` from the repository root and open [the meeting page](http://127.0.0.1:8765). The Python server serves the files in `public/` and streams caption updates to the browser.
 
-1. Select **Guided demo · scripted captions** to try the controls, or choose one sample recording, microphone, or speaker monitor to use local inference.
-   If you connect a device after opening the page or see an audio-device warning, choose **Refresh audio sources** beside the selector. Refresh keeps your meeting settings and selects an available source if yours has disappeared. You can still choose the demo or an available recording while live devices are unavailable.
-2. Select one or two spoken languages and choose **Start meeting**. English appears between the optional Italian and Vietnamese panes. The spoken-language selection applies to recognition. The pane selection controls which captions are visible.
-3. Choose a language from **Language lock** to reprocess the open chunk. With the page focused, **Alt+1** and **Alt+2** select the listed languages and **Alt+0** returns to automatic detection. The dropdown displays the shortcut assignments.
-4. Choose **Live drafts** to see provisional transcripts and translations. Choose **On chunk completion** to see the draft transcript first and receive its translation when the chunk is final. Each draft replaces the previous draft for that chunk. Consecutive chunks in one language share a paragraph. A language change starts a new one.
-5. Choose **Stop meeting** and wait for the current chunk to finish. Select **Download transcript** when it appears. After an error, check the message and select **Start meeting** to try another run.
+## Set up a meeting
 
-The page reconnects to the caption stream after a connection loss and loads the current run's settings and captions. See the [HTTP contract](../docs/api-contract.md) for the payloads.
+1. Choose **Desktop Audio** to caption call playback or **Microphone** for room speech. **Automatic (system default)** follows the system device, including changes during a meeting. Select a named device to keep using it. **Refresh audio sources** updates the list when you connect or disconnect a device.
+2. For a practice run, choose **Guided demo · scripted captions**. A sample recording uses local inference. If models or packages are missing, the page offers the setup guide and a shortcut to the demo.
+3. Set **Other speaker’s language** and **My language** to the languages you expect to hear. Choose **No second language** for a meeting with one spoken language. **Shared language** independently sets the language everyone reads. The defaults are Italian for the other speaker, Vietnamese for you, and English for the shared pane.
+4. Choose **Start meeting** or **Start demo**. The page logs caption text locally for evaluation. The recognition device is under **Advanced setup**.
 
-To reproduce the sample evaluation, choose **Italian + Vietnamese** for the Italian and Vietnamese recordings. For the accented-English recording, choose **English + Vietnamese**. If a spoken language is absent from the selected set, the recognizer must choose from the remaining languages.
+## Read live captions
+
+On desktop the wider shared pane sits between **Other speaker** and **You**. On a phone the shared pane appears first. Each caption identifies the language spoken and whether you are reading the transcript or a translation. Clear **Translations** in either speaker pane to see only its source text. Select it again to restore the translations already received.
+
+Open **Caption settings** to change translation timing or language lock during a meeting. **While people speak** shows draft translations that can change. **After each speech chunk** shows the draft transcript and translates when the chunk ends. Consecutive chunks in one language share a caption paragraph. A language change starts a new paragraph.
+
+**Language lock** reprocesses the open speech chunk. With the page focused, **Alt+1** and **Alt+2** select the listed spoken languages. **Alt+0** restores automatic detection.
+
+Choose **Stop meeting** or **Stop demo** and wait for the current chunk to finish. When final text is available, select **Download transcript** above the captions.

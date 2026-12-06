@@ -12,13 +12,13 @@ From the repository root, start the HTTP server with `python3 -m backend.app`. I
 
 Install the playback decoder as a system dependency. Playback uses FFmpeg first and falls back to GStreamer when the `ffmpeg` executable is missing. If the decoder starts and cannot read the recording, the app reports a playback error.
 
-For an in-person meeting, select the microphone. For a call, select the speaker monitor of the output device playing the remote voices. To select a different audio source, stop the current meeting and start another. On Linux Mint, `pulseaudio-utils` provides `pactl` and `parec`.
+For an in-person meeting, select the microphone. For a call, choose **Desktop Audio**. Automatic capture follows the current default output monitor or microphone. Choosing a named device pins capture to it. To select a different audio source, stop the current meeting and start another. On Linux Mint, `pulseaudio-utils` provides `pactl` and `parec`.
 
-The real pipeline expects a CTranslate2 Whisper model under `models/whisper`, a CTranslate2 NLLB model under `models/nllb`, and the matching Hugging Face tokenizer under `models/nllb-tokenizer`. Follow the [model setup](../docs/model-setup.md) for dependencies and preparation. Select **CPU** in the page's **Settings** if you intend to run Whisper on CPU. NVIDIA GPU mode uses `int8_float16` for Whisper. CPU mode uses `int8`. NLLB translation uses CPU in both modes.
+The real pipeline expects a CTranslate2 Whisper model under `models/whisper`, a CTranslate2 NLLB model under `models/nllb`, and the matching Hugging Face tokenizer under `models/nllb-tokenizer`. Follow the [model setup](../docs/model-setup.md) for dependencies and preparation. Select **CPU** under **Advanced setup → Recognition device** to run Whisper on CPU. NVIDIA GPU mode uses `int8_float16` for Whisper. CPU mode uses `int8`. NLLB translation uses CPU in both modes.
 
 ## Logs and export
 
-Each run has a UTC timestamp and unique suffix. Its `events.jsonl` records the source, settings, audio timing, language decisions, and failures. Select **Log caption text for evaluation** before starting to include caption drafts, final text, and translations in the log. Use the [caption review guide](../docs/review-captions.md) to interpret the timing and compare captions against the recording.
+Each run has a UTC timestamp and unique suffix. Its `events.jsonl` records the source, settings, audio timing, language decisions, and failures. The meeting page enables caption-text logging for each run. API clients can use the optional boolean `debug` field to control it. Use the [caption review guide](../docs/review-captions.md) to interpret the timing and compare captions against the recording.
 
 Stop and clean EOF both finish the open speech chunk. When final text exists, `meetings/<run-id>/transcript.md` contains the transcript and completed translations in speaking order. An input or inference failure reports the error in the page and can still leave a downloadable transcript of completed text.
 

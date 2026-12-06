@@ -1,9 +1,22 @@
 """Local inference and a deterministic, clearly labelled no-model demo."""
+from importlib.util import find_spec
+
 from ..model_setup import MODELS, ROOT, check_models
 
 from .captions import RATE, choose_language
 
 CODES = {"en": "eng_Latn", "vi": "vie_Latn", "it": "ita_Latn"}
+
+
+def model_setup_issue():
+    try:
+        check_models(MODELS)
+    except ValueError:
+        return "model-files"
+    packages = ("ctranslate2", "faster_whisper", "numpy", "sentencepiece", "transformers")
+    if any(find_spec(package) is None for package in packages):
+        return "python-packages"
+    return None
 
 
 class LocalModels:

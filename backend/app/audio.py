@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import selectors
 import subprocess
+from time import monotonic
 
 from .captions import FRAME_BYTES, RATE
 from .engines import DEMO, ROOT
@@ -13,6 +14,22 @@ CLIPS = {
     "clip:en": ("Accented English sample", "english-with-vietnamese-accent.mp3"),
 }
 SAMPLES = ROOT / "ai-translator-sample-audio"
+
+
+AUTO_OUTPUT = "pulse:@DEFAULT_MONITOR@"
+AUTO_INPUT = "pulse:@DEFAULT_SOURCE@"
+
+
+def default_device(source):
+    output = source == AUTO_OUTPUT
+    try:
+        name = subprocess.check_output(["pactl", "get-default-sink" if output else "get-default-source"],
+                                       timeout=2, stderr=subprocess.DEVNULL).decode().strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if not name or (not output and name.endswith(".monitor")):
+        return None
+    return name + ".monitor" if output else name
 
 
 def sources():
@@ -26,6 +43,11 @@ def sources():
         for device in json.loads(raw):
             kind = "Speaker monitor" if device["name"].endswith(".monitor") else "Microphone / input"
             items.append({"id": "pulse:" + device["name"], "label": f"{kind} · {device['description']}"})
+        physical = {item["id"] for item in items}
+        for source in (AUTO_OUTPUT, AUTO_INPUT):
+            name = default_device(source)
+            if name and "pulse:" + name in physical:
+                items.append({"id": source, "label": "Automatic (system default)", "target": "pulse:" + name})
         return items, None
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         return items, "Audio devices unavailable. Check PulseAudio or PipeWire and pactl."
@@ -56,7 +78,7 @@ def _start_recording(file):
                            "to play recordings.") from error
 
 
-def frames(source, stop):
+def frames(source, stop, on_route=None):
     if source == "demo":
         for _ in DEMO:
             for index in range(40):
@@ -69,15 +91,52 @@ def frames(source, stop):
     if source in CLIPS:
         file = SAMPLES / CLIPS[source][1]
         decoder, process = _start_recording(file)
-    else:
-        process = _launch(["parec", "--raw", f"--rate={RATE}", "--channels=1", "--format=s16le",
-                           "--latency-msec=100", "--device", source.removeprefix("pulse:")])
+        yield from _read_pcm(process, stop, decoding=f"{file.name} with {decoder}")
+        return
+
+    automatic = source in (AUTO_INPUT, AUTO_OUTPUT)
+    name = default_device(source) if automatic else source.removeprefix("pulse:")
+    while not stop.is_set():
+        if not name:
+            raise RuntimeError("System audio default unavailable. Refresh audio sources.")
+        # WirePlumber can silently move a named stream when the default changes.
+        # Pin each recorder. Automatic capture chooses when to reopen on a new device.
+        process = _launch(["parec", "--property=node.dont-reconnect=true", "--raw", f"--rate={RATE}", "--channels=1", "--format=s16le",
+                           "--latency-msec=100", "--device", name])
+        next_check = monotonic() + 1
+        next_name = name
+
+        def route_changed():
+            nonlocal next_check, next_name
+            if monotonic() >= next_check:
+                next_name = default_device(source)
+                next_check = monotonic() + 1
+            return next_name != name
+
+        announced = False
+        for pcm in _read_pcm(process, stop, reroute=route_changed if automatic else None):
+            if on_route and not announced:
+                on_route("pulse:" + name)
+                announced = True
+            yield pcm
+        if stop.is_set():
+            return
+        if automatic and next_name == name:
+            next_name = default_device(source)
+        if next_name == name:
+            raise RuntimeError("parec lost its audio source")
+        name = next_name
+
+
+def _read_pcm(process, stop, decoding=None, reroute=None):
     with process:
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
                 buf = bytearray()
                 while not stop.is_set():
+                    if reroute and reroute():
+                        return
                     if not selector.select(timeout=0.15):
                         continue
                     if stop.is_set():
@@ -90,12 +149,9 @@ def frames(source, stop):
                             pass
                         if stop.is_set():
                             return
-                        if source in CLIPS:
-                            if process.returncode:
-                                raise RuntimeError(f"Could not decode {file.name} with {decoder} "
-                                                   f"(exit status {process.returncode}).")
-                        elif process.returncode or source.startswith("pulse:"):
-                            raise RuntimeError("parec lost its audio source")
+                        if decoding and process.returncode:
+                            raise RuntimeError(f"Could not decode {decoding} "
+                                               f"(exit status {process.returncode}).")
                         return
                     buf.extend(piece)
                     if len(buf) == FRAME_BYTES:

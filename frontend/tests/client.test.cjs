@@ -19,6 +19,8 @@ class Element extends EventTarget {
   }
 
   setAttribute(key, value) { this[key] = value; }
+  contains(node) { return this === node || this.children.some((child) => child.contains(node)); }
+  focus() { this.focused = true; }
   get options() { return this.children; }
   get firstChild() { return this; }
   get textContent() { return this.text ?? this.children.map((child) => child.textContent).join(''); }
@@ -48,14 +50,17 @@ function snapshot(revision, state = 'listening', details = {}) {
   };
 }
 
-function browser() {
+function browser(savedPresentation = new Map()) {
   const nodes = Object.fromEntries([
-    'source', 'allowed', 'panes', 'lock', 'mode', 'device', 'debug', 'action', 'status',
-    'message', 'error', 'source-note', 'refresh-sources', 'export', 'board',
+    'source', 'lock', 'mode', 'device', 'action', 'status',
+    'message', 'error', 'source-note', 'refresh-sources', 'export', 'board', 'empty-board', 'empty-hint',
+    'model-setup', 'model-issue', 'use-demo',
+    'audio-device', 'audio-device-field', 'audio-device-label', 'audio-device-note', 'active-source',
+    'meeting-setup', 'caption-settings', 'open-setup', 'open-caption-settings', 'stop', 'timing-note',
+    'logging-note', 'other-language', 'shared-language', 'my-language',
   ].map((id) => [id, new Element(id)]));
-  nodes.allowed.append(...['it', 'en', 'vi'].map((lang) => new Element('input', lang)));
-  nodes.panes.append(...['it', 'vi'].map((lang) => new Element('input', lang)));
   nodes.status.append(new Element('span'));
+  nodes['logging-note'].textContent = 'Caption text is logged locally for evaluation.';
 
   const document = new EventTarget();
   let captionRect = viewport;
@@ -81,6 +86,10 @@ function browser() {
   vm.runInNewContext(script, {
     document,
     window,
+    sessionStorage: {
+      getItem: (key) => savedPresentation.get(key) ?? null,
+      setItem: (key, value) => savedPresentation.set(key, value),
+    },
     crypto: {randomUUID: () => 'c023ae10-7fc2-4fc1-9a74-ad62d89b088b'},
     requestAnimationFrame: (handler) => frames.push(handler),
     EventSource: class {
@@ -137,8 +146,10 @@ function browser() {
       assert.equal(node.disabled, false);
       node.dispatchEvent(new Event('click'));
     },
-    captions(lang) {
-      const pane = nodes.board.children.find((child) => child.dataset.lang === lang);
+    pane(role) { return nodes.board.children.find((child) => child.dataset.role === role); },
+    filter(role) { return this.pane(role).children[0].children[1].children[0]; },
+    captions(langOrRole) {
+      const pane = this.pane(langOrRole) ?? nodes.board.children.find((child) => child.dataset.lang === langOrRole);
       return pane.children[1].children.slice(1).map((row) => row.children.map((part) => part.textContent));
     },
   };
@@ -160,42 +171,297 @@ function startStream(client, state) {
   client.publish(state);
 }
 
+test('starts desktop audio on the system output by default and shows the current route', async () => {
+  const client = browser();
+  const {nodes, calls} = client;
+  const headset = {id: 'pulse:headset.monitor', label: 'Speaker monitor · Monitor of Headset'};
+  const automatic = {id: 'pulse:@DEFAULT_MONITOR@', label: 'Automatic (system default)'};
+  await client.respond({...sources, sources: [...sources.sources, headset, automatic], default_output: headset.id});
+  startStream(client, snapshot(0, 'idle'));
+  assert.equal(nodes.source.value, 'desktop');
+  assert.equal(nodes['audio-device-label'].textContent, 'Output device');
+  assert.equal(nodes['audio-device'].value, 'pulse:@DEFAULT_MONITOR@');
+  assert.match(nodes['audio-device-note'].textContent, /Following system output.*Headset/);
+  assert.equal(nodes['audio-device'].options.find(({value}) => value === headset.id).textContent, 'Headset');
+  assert.match(nodes['logging-note'].textContent, /logged locally/);
+  client.click(nodes.action);
+  assert.equal(calls.at(-1).body.source, 'pulse:@DEFAULT_MONITOR@');
+  assert.equal(calls.at(-1).body.debug, true);
+  await client.respond(snapshot(1, 'listening', {source: 'pulse:@DEFAULT_MONITOR@', capture_source: headset.id}));
+  assert.match(nodes['active-source'].textContent, /Desktop Audio.*Headset.*Automatic/);
+});
+
+test('reports the captured output when the automatic route changes', async () => {
+  const client = browser();
+  const {nodes, calls} = client;
+  const automatic = {id: 'pulse:@DEFAULT_MONITOR@', label: 'Automatic (system default)'};
+  const headset = {id: 'pulse:headset.monitor', label: 'Speaker monitor · Headset'};
+  const speakers = {id: 'pulse:speakers.monitor', label: 'Speaker monitor · Speakers'};
+  const display = {id: 'pulse:display.monitor', label: 'Speaker monitor · Display'};
+  const initial = {...sources, sources: [...sources.sources, headset, automatic], default_output: headset.id};
+  await client.respond(initial);
+  startStream(client, snapshot(1, 'loading', {source: automatic.id}));
+  assert.match(nodes['active-source'].textContent, /Desktop Audio.*Automatic/);
+  assert.doesNotMatch(nodes['active-source'].textContent, /Headset/);
+  client.publish(snapshot(2, 'listening', {source: automatic.id, capture_source: headset.id}));
+  assert.match(nodes['active-source'].textContent, /Headset/);
+  client.publish(snapshot(3, 'listening', {source: automatic.id, capture_source: speakers.id}));
+  assert.equal(calls.at(-1).url, '/api/sources');
+  assert.doesNotMatch(nodes['active-source'].textContent, /Headset/);
+  client.publish(snapshot(4, 'listening', {source: automatic.id, capture_source: display.id}));
+  await client.respond({...initial, sources: [...initial.sources, speakers], default_output: speakers.id});
+  assert.doesNotMatch(nodes['active-source'].textContent, /Speakers/);
+  await client.respond({...initial, sources: [...initial.sources, display], default_output: display.id});
+  assert.match(nodes['active-source'].textContent, /Desktop Audio.*Display.*Automatic/);
+});
+
+test('remembers manually selected input and output devices independently', async () => {
+  const client = browser();
+  const {nodes, calls} = client;
+  const headset = {id: 'pulse:headset.monitor', label: 'Speaker monitor · Headset'};
+  const deskMic = {id: 'pulse:desk-mic', label: 'Microphone / input · Desk microphone'};
+  await client.respond({
+    sources: [...sources.sources, headset, deskMic,
+      {id: 'pulse:@DEFAULT_MONITOR@', label: 'Automatic (system default)'},
+      {id: 'pulse:@DEFAULT_SOURCE@', label: 'Automatic (system default)'}],
+    default_input: 'pulse:mic',
+    default_output: headset.id,
+  });
+  startStream(client, snapshot(0, 'idle'));
+  client.change(nodes['audio-device'], headset.id);
+  client.change(nodes.source, 'mic');
+  assert.equal(nodes['audio-device'].value, 'pulse:@DEFAULT_SOURCE@');
+  assert.match(nodes['audio-device-note'].textContent, /Following system input.*Local microphone/);
+  client.change(nodes['audio-device'], deskMic.id);
+  client.change(nodes.source, 'desktop');
+  assert.equal(nodes['audio-device'].value, headset.id);
+  client.change(nodes.source, 'mic');
+  assert.equal(nodes['audio-device'].value, deskMic.id);
+  client.click(nodes.action);
+  assert.equal(calls.at(-1).body.source, deskMic.id);
+  await client.respond(snapshot(1, 'listening', {source: deskMic.id, capture_source: deskMic.id}));
+  assert.match(nodes['active-source'].textContent, /Microphone.*Desk microphone.*Pinned/);
+});
+
+test('opens either settings panel and enters and leaves compact reading with keyboard focus', async () => {
+  const client = browser();
+  const {nodes, calls} = client;
+  const setup = nodes['meeting-setup'];
+  const captions = nodes['caption-settings'];
+  const setupButton = nodes['open-setup'];
+  const captionsButton = nodes['open-caption-settings'];
+  await client.respond(sources);
+  startStream(client, snapshot(0, 'idle'));
+  assert.equal(setupButton['aria-expanded'], 'true');
+  assert.equal(setup.hidden, false);
+  assert.equal(captionsButton['aria-expanded'], 'false');
+  assert.equal(captions.hidden, true);
+  client.click(captionsButton);
+  assert.equal(setupButton['aria-expanded'], 'false');
+  assert.equal(setup.hidden, true);
+  assert.equal(captionsButton['aria-expanded'], 'true');
+  assert.equal(captions.hidden, false);
+  client.click(setupButton);
+  await client.respond(sources);
+  client.click(nodes.action);
+  await client.respond(snapshot(1));
+  assert.equal(setup.hidden, true);
+  assert.equal(setupButton.disabled, true);
+  assert.equal(nodes.stop.hidden, false);
+  assert.equal(nodes.stop.textContent, 'Stop demo');
+  assert.equal(nodes.stop.focused, true);
+  client.click(captionsButton);
+  client.change(nodes.mode, 'hybrid');
+  assert.match(nodes['timing-note'].textContent, /speech chunk ends/);
+  assert.deepEqual(calls.at(-1), {url: '/api/config', body: {...options, run: 'demo-run', mode: 'hybrid'}});
+  await client.respond(snapshot(2, 'listening', {options: {...options, mode: 'hybrid'}}));
+  client.click(nodes.stop);
+  assert.deepEqual(calls.at(-1), {url: '/api/stop', body: {run: 'demo-run'}});
+  await client.respond(snapshot(3, 'stopping'));
+  assert.equal(nodes.stop.disabled, true);
+  assert.equal(setup.hidden, true);
+  client.publish(snapshot(4, 'finished', {export: 'meetings/demo-run/transcript.md'}));
+  assert.equal(setup.hidden, false);
+  assert.equal(captions.hidden, true);
+  assert.equal(nodes.stop.hidden, true);
+  assert.equal(nodes.action.focused, true);
+  assert.equal(nodes.export.hidden, false);
+});
+
+test('restores setup and the demo fallback when a startup error arrives before the Start response', async () => {
+  const client = browser();
+  const {nodes} = client;
+  await client.respond(sources);
+  startStream(client, snapshot(0, 'idle'));
+  client.change(nodes.source, 'clip:en');
+  client.click(nodes.action);
+  client.click(nodes['open-caption-settings']);
+  client.publish(snapshot(2, 'error', {source: 'clip:en', detail: 'Could not initialize recognition on CUDA.'}));
+  await client.respond(snapshot(1, 'loading', {source: 'clip:en'}));
+  assert.equal(nodes['meeting-setup'].hidden, false);
+  assert.equal(nodes['caption-settings'].hidden, true);
+  assert.equal(nodes['model-setup'].hidden, false);
+  assert.match(nodes.error.textContent, /Could not initialize recognition on CUDA/);
+  assert.equal(nodes.action.focused, true);
+  client.click(nodes['use-demo']);
+  assert.equal(nodes.action.textContent, 'Start demo');
+});
+
+test('keeps each reader’s caption filters local and restores the initiating tab after reload', async () => {
+  const savedPresentation = new Map();
+  const organizer = browser(savedPresentation);
+  await organizer.respond(sources);
+  startStream(organizer, snapshot(0, 'idle'));
+  organizer.change(organizer.nodes['shared-language'], 'it');
+  organizer.click(organizer.nodes.action);
+  assert.deepEqual(organizer.calls.at(-1).body, {
+    ...options, source: 'demo', device: organizer.nodes.device.value, debug: true,
+  });
+  const italian = {lang: 'it', texts: {it: 'Giovedì.', en: 'Thursday.', vi: 'Thứ Năm.'}};
+  const vietnamese = {lang: 'vi', texts: {it: 'Va bene.', en: 'Okay.', vi: 'Được.'}};
+  const active = snapshot(2, 'listening', {paragraphs: [italian], draft: vietnamese});
+  organizer.publish(active);
+  organizer.change(organizer.filter('mine'), false);
+  await organizer.respond(snapshot(1, 'loading'));
+  assert.equal(organizer.pane('shared').dataset.lang, 'it');
+  assert.equal(organizer.filter('mine').checked, false);
+  assert.deepEqual(organizer.captions('other'), [
+    ['Spoken in Italian · Other speaker', 'Giovedì.', ''],
+    ['Translated from Vietnamese · You', '', 'Va bene.'],
+  ]);
+  organizer.change(organizer.filter('other'), false);
+  assert.deepEqual(organizer.calls.map(({url}) => url), ['/api/sources', '/api/start']);
+  assert.deepEqual(organizer.captions('mine'), [['Spoken in Vietnamese · You', '', 'Được.']]);
+  assert.equal(organizer.captions('shared').length, 2);
+
+  const final = snapshot(3, 'listening', {paragraphs: [italian, vietnamese]});
+  organizer.publish(final);
+  assert.deepEqual(organizer.captions('other'), [['Spoken in Italian · Other speaker', 'Giovedì.', '']]);
+  const independent = browser();
+  await independent.respond(sources);
+  startStream(independent, final);
+  assert.equal(independent.filter('other').checked, true);
+  assert.equal(independent.filter('mine').checked, true);
+
+  const reloaded = browser(savedPresentation);
+  await reloaded.respond(sources);
+  startStream(reloaded, final);
+  assert.equal(reloaded.pane('shared').dataset.lang, 'it');
+  assert.equal(reloaded.filter('other').checked, false);
+  assert.equal(reloaded.filter('mine').checked, false);
+  reloaded.change(reloaded.filter('other'), true);
+  assert.deepEqual(reloaded.captions('other'), [
+    ['Spoken in Italian · Other speaker', 'Giovedì.', ''],
+    ['Translated from Vietnamese · You', 'Va bene.', ''],
+  ]);
+  assert.deepEqual(reloaded.captions('mine'), [['Spoken in Vietnamese · You', 'Được.', '']]);
+});
+
+test('does not apply a late Start response’s presentation to a different run', async () => {
+  const client = browser();
+  const {nodes} = client;
+  await client.respond(sources);
+  startStream(client, snapshot(0, 'idle'));
+  client.change(nodes['shared-language'], 'it');
+  client.click(nodes.action);
+  client.publish(snapshot(4, 'listening', {run: 'another-run'}));
+  client.change(client.filter('mine'), false);
+  await client.respond(snapshot(1, 'loading'));
+  assert.equal(client.pane('shared').dataset.lang, 'en');
+  assert.equal(client.filter('mine').checked, false);
+});
+
+test('sends spoken roles in shortcut order and keeps shared language independent', async () => {
+  const client = browser();
+  const {nodes, calls} = client;
+  await client.respond(sources);
+  startStream(client, snapshot(0, 'idle'));
+  assert.equal(nodes['other-language'].value, 'it');
+  assert.equal(nodes['shared-language'].value, 'en');
+  assert.equal(nodes['my-language'].value, 'vi');
+  client.change(nodes['other-language'], 'vi');
+  assert.equal(nodes['my-language'].value, 'it');
+  client.change(nodes['shared-language'], 'it');
+  assert.deepEqual(nodes.lock.options.map(({value}) => value), ['', 'vi', 'it']);
+  assert.equal(client.shortcut('1'), true);
+  client.change(nodes['other-language'], '');
+  assert.deepEqual(nodes.lock.options.map(({value}) => value), ['', 'it']);
+  assert.equal(nodes.lock.value, '');
+  const panes = nodes.board.children;
+  assert.deepEqual(panes.map((pane) => pane.dataset.role), ['shared', 'other', 'mine']);
+  assert.equal(panes[1].hidden, true);
+  assert.equal(panes[0].dataset.lang, 'it');
+  assert.equal(panes[2].dataset.lang, 'it');
+  client.click(nodes.action);
+  assert.deepEqual(calls.at(-1).body, {
+    source: 'demo', device: nodes.device.value, debug: true,
+    allowed: ['it'], panes: ['it', 'en'], lock: null, mode: 'live',
+  });
+});
+
+test('keeps caption filters when the caption stream reconnects', async () => {
+  const client = browser();
+  const {calls, stream} = client;
+  await client.respond(sources);
+  const italian = {lang: 'it', texts: {it: 'Giovedì.', en: 'Thursday.', vi: 'Thứ Năm.'}};
+  const vietnamese = {lang: 'vi', texts: {it: 'Va bene.', en: 'Okay.', vi: 'Được.'}};
+  startStream(client, snapshot(1, 'listening', {paragraphs: [italian], draft: vietnamese}));
+  const spokenItalian = ['Spoken in Italian · Other speaker', 'Giovedì.', ''];
+  const translatedDraft = ['Translated from Vietnamese · You', '', 'Va bene.'];
+  assert.deepEqual(client.captions('other'), [spokenItalian, translatedDraft]);
+  assert.equal(client.filter('other').checked, true);
+  assert.equal(client.filter('mine').checked, true);
+  assert.equal(client.pane('shared').children[1].children[2].dataset.author, 'mine');
+  client.change(client.filter('other'), false);
+  assert.ok(calls.every(({url}) => url === '/api/sources'));
+  assert.deepEqual(client.captions('other'), [spokenItalian]);
+  assert.equal(client.filter('mine').checked, true);
+  client.change(client.filter('mine'), false);
+  const final = snapshot(2, 'listening', {paragraphs: [italian, vietnamese]});
+  client.publish(final);
+  assert.deepEqual(client.captions('mine'), [['Spoken in Vietnamese · You', 'Được.', '']]);
+  stream.onerror();
+  startStream(client, final);
+  await client.respond(sources);
+  assert.equal(client.filter('other').checked, false);
+  assert.equal(client.filter('mine').checked, false);
+  client.change(client.filter('other'), true);
+  assert.deepEqual(client.captions('other'), [spokenItalian, ['Translated from Vietnamese · You', 'Va bene.', '']]);
+  assert.deepEqual(client.captions('mine'), [['Spoken in Vietnamese · You', 'Được.', '']]);
+});
+
 test('starts using local setup after idle updates and stops with a downloadable transcript', async () => {
   const client = browser();
   const {nodes, calls} = client;
   await client.respond(sources);
   startStream(client, snapshot(0, 'idle'));
   assert.match(nodes['source-note'].textContent, /scripted captions/);
-  assert.deepEqual(nodes.board.children.map((pane) => pane.dataset.lang), ['it', 'en', 'vi']);
-  const [italian, english, vietnamese] = nodes.allowed.children;
-  assert.equal(english.disabled, true);
-  client.change(vietnamese, false);
-  assert.equal(italian.disabled, true);
-  client.change(english, true);
+  assert.deepEqual(nodes.board.children.map((pane) => pane.dataset.lang), ['en', 'it', 'vi']);
+  client.change(nodes['my-language'], 'en');
   client.change(nodes.source, 'clip:en');
   assert.match(nodes['source-note'].textContent, /local speech recognition/);
   assert.equal(client.shortcut('2'), true);
-  client.change(nodes.panes.children[0], false);
   client.change(nodes.mode, 'hybrid');
   client.change(nodes.device, 'cpu');
-  client.change(nodes.debug, true);
 
   client.publish(snapshot(1, 'idle'));
   assert.equal(nodes.lock.value, 'en');
-  assert.deepEqual(nodes.board.children.filter((pane) => !pane.hidden).map((pane) => pane.dataset.lang), ['en', 'vi']);
+  assert.deepEqual(nodes.board.children.filter((pane) => !pane.hidden).map((pane) => pane.dataset.lang), ['en', 'it', 'en']);
   client.click(nodes.action);
-  const chosen = {allowed: ['it', 'en'], panes: ['en', 'vi'], lock: 'en', mode: 'hybrid'};
+  const chosen = {
+    allowed: ['it', 'en'], panes: ['it', 'en'], lock: 'en', mode: 'hybrid',
+  };
   assert.deepEqual(calls.at(-1), {
     url: '/api/start', body: {...chosen, source: 'clip:en', device: 'cpu', debug: true},
   });
   const active = {options: chosen, source: 'clip:en'};
   await client.respond(snapshot(2, 'loading', active));
   assert.equal(nodes.source.disabled, true);
-  assert.equal(nodes.action.textContent, 'Stop meeting');
-  client.click(nodes.action);
+  assert.equal(nodes.stop.textContent, 'Stop meeting');
+  client.click(nodes.stop);
   assert.deepEqual(calls.at(-1), {url: '/api/stop', body: {run: 'demo-run'}});
   await client.respond(snapshot(3, 'stopping', active));
-  assert.equal(nodes.action.disabled, true);
+  assert.equal(nodes.stop.disabled, true);
   client.publish(snapshot(4, 'finished', {...active, detail: 'Transcript saved', export: 'meetings/demo-run/transcript.md'}));
   assert.equal(nodes.export.hidden, false);
   assert.equal(nodes.export.download, 'demo-run-transcript.md');
@@ -209,7 +475,8 @@ test('uses the active meeting options and resumes after a request error and a di
   const chosen = {allowed: ['vi', 'it'], panes: ['en', 'vi'], lock: 'vi', mode: 'hybrid'};
   const active = {options: chosen, source: 'pulse:mic'};
   startStream(client, snapshot(5, 'listening', active));
-  assert.equal(nodes.source.value, 'pulse:mic');
+  assert.equal(nodes.source.value, 'mic');
+  assert.equal(nodes['audio-device'].value, 'pulse:mic');
   assert.equal(nodes.mode.value, 'hybrid');
   assert.equal(nodes.lock.value, 'vi');
   assert.equal(nodes['refresh-sources'].hidden, false);
@@ -236,11 +503,11 @@ test('uses the active meeting options and resumes after a request error and a di
   assert.equal(nodes.lock.value, '');
   stream.onerror();
   assert.match(nodes.status.textContent, /Reconnecting/);
-  assert.equal(nodes.action.disabled, true);
+  assert.equal(nodes.stop.disabled, true);
   startStream(client, snapshot(1, 'listening', {...active, run: 'new-run'}));
   await client.respond(sources);
   assert.equal(nodes.status.textContent, 'Listening');
-  assert.equal(nodes.action.disabled, false);
+  assert.equal(nodes.stop.disabled, false);
   assert.equal(nodes.lock.value, 'vi');
 });
 
@@ -269,11 +536,25 @@ test('can use the demo and a recording with a device warning and start with the 
   await client.respond({sources: [...demoAndRecording, monitor], warning: null});
   assert.doesNotMatch(nodes['source-note'].textContent, /Audio devices unavailable/);
   assert.equal(nodes.source.value, 'clip:en');
-  assert.ok(nodes.source.options.some((option) => option.value === monitor.id));
-  client.change(nodes.source, monitor.id);
+  assert.ok(nodes.source.options.some((option) => option.value === 'desktop'));
+  client.change(nodes.source, 'desktop');
+  assert.equal(nodes['audio-device'].value, monitor.id);
   client.click(nodes.action);
   assert.equal(calls.at(-1).url, '/api/start');
   assert.equal(calls.at(-1).body.source, monitor.id);
+});
+
+test('offers the scripted demo and retry when initial discovery fails', async () => {
+  const client = browser();
+  const {nodes, calls} = client;
+  await client.reject();
+  startStream(client, snapshot(0, 'idle'));
+  assert.equal(nodes.source.value, 'demo');
+  assert.match(nodes['source-note'].textContent, /Could not load audio sources/);
+  assert.equal(nodes['refresh-sources'].disabled, false);
+  client.click(nodes.action);
+  assert.equal(calls.at(-1).body.source, 'demo');
+  await client.respond(snapshot(1, 'listening'));
 });
 
 test('finds a newly connected microphone after healthy discovery and preserves setup', async () => {
@@ -282,27 +563,63 @@ test('finds a newly connected microphone after healthy discovery and preserves s
   await client.respond({sources: demoAndRecording, warning: null});
   startStream(client, snapshot(0, 'idle'));
   client.change(nodes.source, 'clip:en');
-  const [, english, vietnamese] = nodes.allowed.children;
-  client.change(vietnamese, false);
-  client.change(english, true);
-  client.change(nodes.panes.children[0], false);
+  client.change(nodes['my-language'], 'en');
   client.change(nodes.lock, 'en');
   client.change(nodes.mode, 'hybrid');
   client.change(nodes.device, 'cpu');
-  client.change(nodes.debug, true);
 
   assert.equal(nodes['refresh-sources'].hidden, false);
   client.click(nodes['refresh-sources']);
   await client.respond(sources);
   assert.equal(nodes.source.value, 'clip:en');
-  assert.ok(nodes.source.options.some((option) => option.value === 'pulse:mic'));
-  client.change(nodes.source, 'pulse:mic');
+  assert.ok(nodes.source.options.some((option) => option.value === 'mic'));
+  client.change(nodes.source, 'mic');
   client.click(nodes.action);
   assert.deepEqual(calls.at(-1), {
     url: '/api/start',
-    body: {source: 'pulse:mic', allowed: ['it', 'en'], panes: ['en', 'vi'], lock: 'en',
+    body: {source: 'pulse:mic', allowed: ['it', 'en'], panes: ['it', 'en'], lock: 'en',
       mode: 'hybrid', device: 'cpu', debug: true},
   });
+});
+
+test('explains what real audio needs and offers a working guided demo from setup', async () => {
+  const client = browser();
+  const {nodes, calls} = client;
+  await client.respond({...sources, model_setup_issue: 'model-files'});
+  startStream(client, snapshot(0, 'idle'));
+  assert.equal(nodes.action.textContent, 'Start demo');
+  assert.equal(nodes.board.hidden, true);
+  assert.equal(nodes['empty-board'].hidden, false);
+
+  client.change(nodes.source, 'clip:en');
+  assert.equal(nodes.action.disabled, true);
+  assert.equal(nodes.status.textContent, 'Model setup required');
+  assert.equal(nodes['model-setup'].hidden, false);
+  assert.match(nodes['model-issue'].textContent, /Whisper and NLLB/);
+  assert.equal(nodes.error.hidden, true);
+
+  client.click(nodes['refresh-sources']);
+  await client.respond({...sources, model_setup_issue: 'python-packages'});
+  assert.match(nodes['model-issue'].textContent, /Python inference packages/);
+  assert.equal(nodes.action.disabled, true);
+  client.click(nodes['refresh-sources']);
+  await client.respond({...sources, model_setup_issue: null});
+  assert.equal(nodes.action.disabled, false);
+  assert.equal(nodes['model-setup'].hidden, true);
+  assert.equal(nodes.source.value, 'clip:en');
+
+  client.click(nodes['refresh-sources']);
+  await client.respond({...sources, model_setup_issue: 'model-files'});
+  client.click(nodes['use-demo']);
+  assert.equal(nodes['model-setup'].hidden, true);
+  assert.equal(nodes.source.value, 'demo');
+  assert.equal(nodes.action.focused, true);
+  client.click(nodes.action);
+  assert.equal(calls.at(-1).body.source, 'demo');
+  await client.respond(snapshot(1, 'listening'));
+  assert.equal(nodes.status.textContent, 'Playing demo');
+  assert.equal(nodes.board.hidden, false);
+  assert.equal(nodes['empty-board'].hidden, true);
 });
 
 test('uses the available source displayed after the selected microphone disappears during setup', async () => {
@@ -310,11 +627,11 @@ test('uses the available source displayed after the selected microphone disappea
   const {nodes, calls} = client;
   await client.respond(sources);
   startStream(client, snapshot(0, 'idle'));
-  client.change(nodes.source, 'pulse:mic');
+  client.change(nodes.source, 'mic');
   client.click(nodes['refresh-sources']);
   await client.respond({sources: demoAndRecording, warning: null});
   assert.equal(nodes.source.value, 'demo');
-  assert.ok(nodes.source.options.every((option) => option.value !== 'pulse:mic'));
+  assert.ok(nodes.source.options.every((option) => option.value !== 'mic'));
   assert.ok(calls.every(({url}) => url === '/api/sources'));
   client.click(nodes.action);
   assert.equal(calls.at(-1).url, '/api/start');
@@ -326,22 +643,23 @@ test('keeps the active source during an in-flight refresh and falls back after t
   const {nodes, calls} = client;
   await client.respond(sources);
   startStream(client, snapshot(0, 'idle'));
-  client.change(nodes.source, 'pulse:mic');
+  client.change(nodes.source, 'mic');
   client.click(nodes['refresh-sources']);
 
   const paragraph = {lang: 'it', start: 0, texts: {it: 'Grazie.', en: 'Thank you.'}};
   const run = {source: 'pulse:mic', paragraphs: [paragraph]};
   client.publish(snapshot(1, 'listening', run));
   await client.respond({sources: demoAndRecording, warning: null});
-  assert.equal(nodes.source.value, 'pulse:mic');
+  assert.equal(nodes.source.value, 'mic');
+  assert.equal(nodes['audio-device'].value, 'pulse:mic');
   assert.equal(nodes.source.disabled, true);
-  assert.equal(nodes.action.textContent, 'Stop meeting');
+  assert.equal(nodes.stop.textContent, 'Stop meeting');
 
   client.publish(snapshot(2, 'finished', {...run, export: 'meetings/demo-run/transcript.md'}));
   assert.equal(nodes.source.value, 'demo');
   assert.equal(nodes.export.hidden, false);
-  assert.deepEqual(client.captions('en'), [['Translated · IT', 'Thank you.', '']]);
-  assert.match(nodes['source-note'].textContent, /displayed captions used local speech recognition/);
+  assert.deepEqual(client.captions('en'), [['Translated from Italian · Other speaker', 'Thank you.', '']]);
+  assert.match(nodes.message.textContent, /displayed captions used local speech recognition/);
   assert.ok(calls.every(({url}) => url === '/api/sources'));
   client.click(nodes.action);
   assert.equal(calls.at(-1).url, '/api/start');
@@ -363,8 +681,51 @@ test('loads a saved real meeting on a fresh page and keeps its source clear when
   client.change(nodes.source, 'demo');
   client.publish(saved);
   assert.equal(nodes.source.value, 'demo');
-  assert.match(nodes['source-note'].textContent, /displayed captions used local speech recognition/);
+  assert.match(nodes.message.textContent, /displayed captions used local speech recognition/);
   assert.match(nodes['source-note'].textContent, /scripted demo|scripted captions/);
+});
+
+test('restores a finished meeting source against the fresh discovery list on reconnect', async (t) => {
+  for (const snapshotFirst of [true, false]) {
+    await t.test(snapshotFirst ? 'snapshot arrives first' : 'discovery arrives first', async () => {
+      const client = browser();
+      const {nodes, calls, stream} = client;
+      await client.respond({sources: demoAndRecording, warning: null});
+      startStream(client, snapshot(0, 'idle'));
+      stream.onerror();
+      stream.onopen();
+      const saved = snapshot(3, 'finished', {source: 'pulse:mic'});
+      if (snapshotFirst) {
+        client.publish(saved);
+        assert.equal(nodes.action.disabled, true);
+        await client.respond(sources);
+      } else {
+        await client.respond(sources);
+        client.publish(saved);
+      }
+      assert.equal(nodes.source.value, 'mic');
+      assert.equal(nodes['audio-device'].value, 'pulse:mic');
+      client.click(nodes.action);
+      assert.equal(calls.at(-1).url, '/api/start');
+      assert.equal(calls.at(-1).body.source, 'pulse:mic');
+    });
+  }
+});
+
+test('rechecks a finished meeting source that the discovery before that run did not list', async () => {
+  const client = browser();
+  const {nodes, calls} = client;
+  await client.respond({sources: demoAndRecording, warning: null});
+  startStream(client, snapshot(0, 'idle'));
+  client.publish(snapshot(1, 'listening', {source: 'pulse:mic'}));
+  client.publish(snapshot(2, 'finished', {source: 'pulse:mic'}));
+  client.click(nodes['refresh-sources']);
+  await client.respond(sources);
+  assert.equal(nodes.source.value, 'mic');
+  assert.equal(nodes['audio-device'].value, 'pulse:mic');
+  client.click(nodes.action);
+  assert.equal(calls.at(-1).url, '/api/start');
+  assert.equal(calls.at(-1).body.source, 'pulse:mic');
 });
 
 test('revises a whole draft and groups speech after pauses and language switches', async () => {
@@ -372,30 +733,30 @@ test('revises a whole draft and groups speech after pauses and language switches
   await client.respond(sources);
   const italianDraft = {lang: 'it', start: 0, texts: {it: 'Venerdì', en: 'Friday'}};
   startStream(client, snapshot(1, 'listening', {draft: italianDraft}));
-  assert.deepEqual(client.captions('en'), [['Translated · IT', '', 'Friday']]);
+  assert.deepEqual(client.captions('en'), [['Translated from Italian · Other speaker', '', 'Friday']]);
 
   const corrected = {lang: 'it', start: 0, texts: {it: 'Giovedì'}};
   client.publish(snapshot(2, 'listening', {draft: corrected}));
-  assert.deepEqual(client.captions('it'), [['Spoken · IT', '', 'Giovedì']]);
+  assert.deepEqual(client.captions('it'), [['Spoken in Italian · Other speaker', '', 'Giovedì']]);
   assert.deepEqual(client.captions('en'), []);
   const italian = {...corrected, texts: {it: 'Giovedì.', en: 'Thursday.'}};
   client.publish(snapshot(3, 'listening', {paragraphs: [italian]}));
 
   const afterPause = {lang: 'it', start: 5, texts: {it: 'Alle nove.', en: 'At nine.'}};
   client.publish(snapshot(4, 'listening', {paragraphs: [italian], draft: afterPause}));
-  assert.deepEqual(client.captions('en'), [['Translated · IT', 'Thursday.', ' At nine.']]);
+  assert.deepEqual(client.captions('en'), [['Translated from Italian · Other speaker', 'Thursday.', ' At nine.']]);
   const longerItalian = {...italian, texts: {it: 'Giovedì. Alle nove.', en: 'Thursday. At nine.'}};
   const vietnameseDraft = {lang: 'vi', start: 9, texts: {vi: 'Được.', en: 'OK.'}};
   client.publish(snapshot(5, 'listening', {paragraphs: [longerItalian], draft: vietnameseDraft}));
   assert.deepEqual(client.captions('en'), [
-    ['Translated · IT', 'Thursday. At nine.', ''], ['Translated · VI', '', 'OK.'],
+    ['Translated from Italian · Other speaker', 'Thursday. At nine.', ''], ['Translated from Vietnamese · You', '', 'OK.'],
   ]);
   const italianAgain = {lang: 'it', start: 11, texts: {it: 'A presto.', en: 'See you.'}};
   client.publish(snapshot(6, 'listening', {paragraphs: [longerItalian, vietnameseDraft], draft: italianAgain}));
   assert.deepEqual(client.captions('en'), [
-    ['Translated · IT', 'Thursday. At nine.', ''],
-    ['Translated · VI', 'OK.', ''],
-    ['Translated · IT', '', 'See you.'],
+    ['Translated from Italian · Other speaker', 'Thursday. At nine.', ''],
+    ['Translated from Vietnamese · You', 'OK.', ''],
+    ['Translated from Italian · Other speaker', '', 'See you.'],
   ]);
   client.frame();
   client.frame();
@@ -456,6 +817,50 @@ test('observes only English revisions painted on a visible, connected page', asy
   assert.deepEqual(captionReceipts(client), [receipt]);
 });
 
+test('observes English when either matching role shows it and skips hidden translations', async () => {
+  const client = browser();
+  await client.respond(sources);
+  const englishSpeaker = {...options, allowed: ['it', 'en'], panes: ['it', 'en']};
+  startStream(client, captionSnapshot(1, {options: englishSpeaker}));
+  client.change(client.filter('mine'), false);
+  assert.equal(client.captions('mine').length, 0);
+  client.pane('mine').children[1].getBoundingClientRect = () => ({...viewport, top: 800, bottom: 1400});
+  client.frame();
+  client.frame();
+  assert.deepEqual(captionReceipts(client).map(({revision}) => revision), [1]);
+  await client.respond({accepted: true});
+
+  client.publish(captionSnapshot(2, {options: englishSpeaker, state: 'finished'}));
+  client.change(client.nodes['shared-language'], 'it');
+  client.click(client.nodes.action);
+  await client.respond(captionSnapshot(3, {options: englishSpeaker, run: 'next-run'}));
+  client.pane('mine').children[1].getBoundingClientRect = () => viewport;
+  client.change(client.filter('mine'), false);
+  client.frame();
+  client.frame();
+  assert.deepEqual(captionReceipts(client).map(({revision}) => revision), [1]);
+  client.change(client.filter('mine'), true);
+  client.frame();
+  client.frame();
+  assert.deepEqual(captionReceipts(client).map(({revision}) => revision), [1, 3]);
+  await client.respond({accepted: true});
+});
+
+test('stops observing the previous run when a new meeting starts', async () => {
+  const client = browser();
+  await client.respond(sources);
+  startStream(client, captionSnapshot(1, {state: 'finished'}));
+  client.click(client.nodes.action);
+  client.frame();
+  client.frame();
+  assert.deepEqual(captionReceipts(client), []);
+  await client.respond(captionSnapshot(2, {run: 'new-run'}));
+  client.frame();
+  client.frame();
+  assert.deepEqual(captionReceipts(client).map(({run, revision}) => [run, revision]), [['new-run', 2]]);
+  await client.respond({accepted: true});
+});
+
 function captionSnapshot(revision, details) {
   return snapshot(revision, 'listening', {
     paragraphs: [{lang: 'it', start: 0, texts: {en: 'Thursday.'}}],
@@ -488,8 +893,8 @@ test('retries failed caption receipts after a later render or reconnect', async 
   client.frame();
   assert.deepEqual(captionReceipts(client), [receipt]);
   assert.equal(client.nodes.error.hidden, true);
-  assert.equal(client.nodes.action.disabled, false);
-  assert.deepEqual(client.captions('en'), [['Translated · IT', 'Thursday.', '']]);
+  assert.equal(client.nodes.stop.disabled, false);
+  assert.deepEqual(client.captions('en'), [['Translated from Italian · Other speaker', 'Thursday.', '']]);
 
   client.visibility('hidden');
   client.publish(caption);

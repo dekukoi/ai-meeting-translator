@@ -29,6 +29,7 @@ class Meeting:
         self.options = Options(("it", "vi"), ("it", "en", "vi"), None, "live")
         self.paragraphs = []
         self.draft = self.export = None
+        self.capture_source = None
         self.source = "demo"
         self.debug = False
 
@@ -43,7 +44,7 @@ class Meeting:
             state = {"revision": self.revision, "run": self.run_id, "state": self.state,
                      "detail": self.detail, "options": asdict(self.options), "source": self.source,
                      "paragraphs": [p.view() for p in self.paragraphs], "draft": self.draft,
-                     "export": self.export}
+                     "export": self.export, "capture_source": self.capture_source}
             if self.debug:
                 markers = list(self.final_english)
                 if self.draft_english is not None:
@@ -56,6 +57,7 @@ class Meeting:
             if self.state not in ("idle", "finished", "error"):
                 raise ValueError("A meeting is already active")
             self.run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:10]
+            self.capture_source = None
             self.source, self.options, self.debug = source, options, debug
             self.state, self.detail = "loading", "Preparing audio and models"
             self.stop_event = Event()
@@ -79,6 +81,7 @@ class Meeting:
                       options=asdict(options), debug=debug)
             self.changed()
             Thread(target=self._run, args=(device,), daemon=True).start()
+            return self.snapshot()
 
     def configure(self, options, run_id):
         with self.cv:
@@ -155,13 +158,22 @@ class Meeting:
             self.stop_event.set()
         self.cv.notify_all()
 
+    def _capture_route(self, source):
+        with self.cv:
+            self.capture_source = source
+            self.changed()
+
     def _capture(self):
         try:
             with self.cv:
                 if self.stop_event.is_set():
                     return
                 self._log("capture_start", elapsed=monotonic() - self.started)
-            for pcm in self.frame_source(self.source, self.stop_event):
+            if self.frame_source is frames:
+                capture = frames(self.source, self.stop_event, on_route=self._capture_route)
+            else:
+                capture = self.frame_source(self.source, self.stop_event)
+            for pcm in capture:
                 with self.cv:
                     self._queue(self.segmenter.feed(pcm))
                     if self.stop_event.is_set():
