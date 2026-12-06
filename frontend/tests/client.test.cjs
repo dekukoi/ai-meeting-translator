@@ -41,7 +41,7 @@ class Element extends EventTarget {
   querySelectorAll(tag) { return this.children.filter((child) => child.tagName === tag); }
 }
 
-const options = {allowed: ['it', 'vi'], panes: ['it', 'en', 'vi'], lock: null, mode: 'live'};
+const options = {allowed: ['it', 'vi'], panes: ['it', 'en', 'vi'], shared: 'en', lock: null, mode: 'live'};
 
 function snapshot(revision, state = 'listening', details = {}) {
   return {
@@ -50,7 +50,7 @@ function snapshot(revision, state = 'listening', details = {}) {
   };
 }
 
-function browser(savedPresentation = new Map()) {
+function browser(devicePreferences = new Map()) {
   const nodes = Object.fromEntries([
     'source', 'lock', 'mode', 'device', 'action', 'status',
     'message', 'error', 'source-note', 'refresh-sources', 'export', 'board', 'empty-board', 'empty-hint',
@@ -86,9 +86,9 @@ function browser(savedPresentation = new Map()) {
   vm.runInNewContext(script, {
     document,
     window,
-    sessionStorage: {
-      getItem: (key) => savedPresentation.get(key) ?? null,
-      setItem: (key, value) => savedPresentation.set(key, value),
+    localStorage: {
+      getItem: (key) => devicePreferences.get(key) ?? null,
+      setItem: (key, value) => devicePreferences.set(key, value),
     },
     crypto: {randomUUID: () => 'c023ae10-7fc2-4fc1-9a74-ad62d89b088b'},
     requestAnimationFrame: (handler) => frames.push(handler),
@@ -147,7 +147,6 @@ function browser(savedPresentation = new Map()) {
       node.dispatchEvent(new Event('click'));
     },
     pane(role) { return nodes.board.children.find((child) => child.dataset.role === role); },
-    filter(role) { return this.pane(role).children[0].children[1].children[0]; },
     captions(langOrRole) {
       const pane = this.pane(langOrRole) ?? nodes.board.children.find((child) => child.dataset.lang === langOrRole);
       return pane.children[1].children.slice(1).map((row) => row.children.map((part) => part.textContent));
@@ -307,57 +306,68 @@ test('restores setup and the demo fallback when a startup error arrives before t
   assert.equal(nodes.action.textContent, 'Start demo');
 });
 
-test('keeps each reader’s caption filters local and restores the initiating tab after reload', async () => {
-  const savedPresentation = new Map();
-  const organizer = browser(savedPresentation);
+test('displays the same shared language in each tab and keeps speaker captions in their original language', async () => {
+  const organizer = browser();
   await organizer.respond(sources);
   startStream(organizer, snapshot(0, 'idle'));
   organizer.change(organizer.nodes['shared-language'], 'it');
   organizer.click(organizer.nodes.action);
+  const selected = {...options, shared: 'it', panes: ['it', 'vi']};
   assert.deepEqual(organizer.calls.at(-1).body, {
-    ...options, source: 'demo', device: organizer.nodes.device.value, debug: true,
+    ...selected, source: 'demo', device: organizer.nodes.device.value, debug: true,
   });
-  const italian = {lang: 'it', texts: {it: 'Giovedì.', en: 'Thursday.', vi: 'Thứ Năm.'}};
-  const vietnamese = {lang: 'vi', texts: {it: 'Va bene.', en: 'Okay.', vi: 'Được.'}};
-  const active = snapshot(2, 'listening', {paragraphs: [italian], draft: vietnamese});
+  const italian = {lang: 'it', texts: {it: 'Giovedì.'}};
+  const vietnamese = {lang: 'vi', texts: {it: 'Va bene.', vi: 'Được.'}};
+  const active = snapshot(2, 'listening', {options: selected, paragraphs: [italian], draft: vietnamese});
   organizer.publish(active);
-  organizer.change(organizer.filter('mine'), false);
-  await organizer.respond(snapshot(1, 'loading'));
-  assert.equal(organizer.pane('shared').dataset.lang, 'it');
-  assert.equal(organizer.filter('mine').checked, false);
-  assert.deepEqual(organizer.captions('other'), [
-    ['Spoken in Italian · Other speaker', 'Giovedì.', ''],
-    ['Translated from Vietnamese · You', '', 'Va bene.'],
-  ]);
-  organizer.change(organizer.filter('other'), false);
-  assert.deepEqual(organizer.calls.map(({url}) => url), ['/api/sources', '/api/start']);
-  assert.deepEqual(organizer.captions('mine'), [['Spoken in Vietnamese · You', '', 'Được.']]);
-  assert.equal(organizer.captions('shared').length, 2);
-
-  const final = snapshot(3, 'listening', {paragraphs: [italian, vietnamese]});
-  organizer.publish(final);
-  assert.deepEqual(organizer.captions('other'), [['Spoken in Italian · Other speaker', 'Giovedì.', '']]);
+  await organizer.respond(snapshot(1, 'loading', {options: selected}));
   const independent = browser();
   await independent.respond(sources);
-  startStream(independent, final);
-  assert.equal(independent.filter('other').checked, true);
-  assert.equal(independent.filter('mine').checked, true);
-
-  const reloaded = browser(savedPresentation);
-  await reloaded.respond(sources);
-  startStream(reloaded, final);
-  assert.equal(reloaded.pane('shared').dataset.lang, 'it');
-  assert.equal(reloaded.filter('other').checked, false);
-  assert.equal(reloaded.filter('mine').checked, false);
-  reloaded.change(reloaded.filter('other'), true);
-  assert.deepEqual(reloaded.captions('other'), [
-    ['Spoken in Italian · Other speaker', 'Giovedì.', ''],
-    ['Translated from Vietnamese · You', 'Va bene.', ''],
-  ]);
-  assert.deepEqual(reloaded.captions('mine'), [['Spoken in Vietnamese · You', 'Được.', '']]);
+  startStream(independent, active);
+  for (const reader of [organizer, independent]) {
+    assert.equal(reader.pane('shared').dataset.lang, 'it');
+    assert.deepEqual(reader.captions('shared'), [
+      ['Spoken in Italian · Other speaker', 'Giovedì.', ''],
+      ['Translated from Vietnamese · You', '', 'Va bene.'],
+    ]);
+    assert.deepEqual(reader.captions('other'), [['Spoken in Italian · Other speaker', 'Giovedì.', '']]);
+    assert.deepEqual(reader.captions('mine'), [['Spoken in Vietnamese · You', '', 'Được.']]);
+  }
 });
 
-test('does not apply a late Start response’s presentation to a different run', async () => {
+test('restores the selected shared language from the reconnect snapshot when the Start response is lost', async () => {
+  const client = browser();
+  await client.respond(sources);
+  startStream(client, snapshot(0, 'idle'));
+  client.change(client.nodes['shared-language'], 'vi');
+  client.click(client.nodes.action);
+  client.stream.onerror();
+  await client.reject();
+  const active = snapshot(2, 'listening', {options: {...options, shared: 'vi', panes: ['it', 'vi']}});
+  startStream(client, active);
+  await client.respond(sources);
+  assert.equal(client.pane('shared').dataset.lang, 'vi');
+
+  const reloaded = browser();
+  await reloaded.respond(sources);
+  startStream(reloaded, active);
+  assert.equal(reloaded.pane('shared').dataset.lang, 'vi');
+});
+
+test('does not restore an unconfirmed selection after a different meeting supersedes it', async () => {
+  const client = browser();
+  await client.respond(sources);
+  startStream(client, snapshot(0, 'idle'));
+  client.change(client.nodes['shared-language'], 'vi');
+  client.click(client.nodes.action);
+  await client.reject();
+  client.publish(snapshot(2, 'listening', {source: 'clip:en', run: 'other-run'}));
+  assert.equal(client.pane('shared').dataset.lang, 'en');
+  client.publish(snapshot(3, 'listening', {run: 'later-run'}));
+  assert.equal(client.pane('shared').dataset.lang, 'en');
+});
+
+test('does not apply a late Start response’s shared language to a different run', async () => {
   const client = browser();
   const {nodes} = client;
   await client.respond(sources);
@@ -365,10 +375,26 @@ test('does not apply a late Start response’s presentation to a different run',
   client.change(nodes['shared-language'], 'it');
   client.click(nodes.action);
   client.publish(snapshot(4, 'listening', {run: 'another-run'}));
-  client.change(client.filter('mine'), false);
-  await client.respond(snapshot(1, 'loading'));
+  await client.respond(snapshot(1, 'loading', {options: {...options, shared: 'it'}}));
   assert.equal(client.pane('shared').dataset.lang, 'en');
-  assert.equal(client.filter('mine').checked, false);
+});
+
+test('uses the active meeting’s shared language when another tab won Start', async () => {
+  const client = browser();
+  await client.respond(sources);
+  startStream(client, snapshot(0, 'idle'));
+  client.change(client.nodes['shared-language'], 'vi');
+  client.click(client.nodes.action);
+  const active = snapshot(1, 'listening', {run: 'another-tab'});
+  client.publish(active);
+  assert.equal(client.pane('shared').dataset.lang, 'en');
+  await client.respond({error: 'A meeting is already active'}, 400);
+  assert.equal(client.pane('shared').dataset.lang, 'en');
+
+  const reloaded = browser();
+  await reloaded.respond(sources);
+  startStream(reloaded, active);
+  assert.equal(reloaded.pane('shared').dataset.lang, 'en');
 });
 
 test('sends spoken roles in shortcut order and keeps shared language independent', async () => {
@@ -395,38 +421,26 @@ test('sends spoken roles in shortcut order and keeps shared language independent
   client.click(nodes.action);
   assert.deepEqual(calls.at(-1).body, {
     source: 'demo', device: nodes.device.value, debug: true,
-    allowed: ['it'], panes: ['it', 'en'], lock: null, mode: 'live',
+    allowed: ['it'], panes: ['it'], shared: 'it', lock: null, mode: 'live',
   });
 });
 
-test('keeps caption filters when the caption stream reconnects', async () => {
+test('keeps translations in the shared pane when the caption stream reconnects', async () => {
   const client = browser();
-  const {calls, stream} = client;
   await client.respond(sources);
-  const italian = {lang: 'it', texts: {it: 'Giovedì.', en: 'Thursday.', vi: 'Thứ Năm.'}};
-  const vietnamese = {lang: 'vi', texts: {it: 'Va bene.', en: 'Okay.', vi: 'Được.'}};
+  const italian = {lang: 'it', texts: {it: 'Giovedì.', en: 'Thursday.'}};
+  const vietnamese = {lang: 'vi', texts: {en: 'Okay.', vi: 'Được.'}};
   startStream(client, snapshot(1, 'listening', {paragraphs: [italian], draft: vietnamese}));
-  const spokenItalian = ['Spoken in Italian · Other speaker', 'Giovedì.', ''];
-  const translatedDraft = ['Translated from Vietnamese · You', '', 'Va bene.'];
-  assert.deepEqual(client.captions('other'), [spokenItalian, translatedDraft]);
-  assert.equal(client.filter('other').checked, true);
-  assert.equal(client.filter('mine').checked, true);
   assert.equal(client.pane('shared').children[1].children[2].dataset.author, 'mine');
-  client.change(client.filter('other'), false);
-  assert.ok(calls.every(({url}) => url === '/api/sources'));
-  assert.deepEqual(client.captions('other'), [spokenItalian]);
-  assert.equal(client.filter('mine').checked, true);
-  client.change(client.filter('mine'), false);
   const final = snapshot(2, 'listening', {paragraphs: [italian, vietnamese]});
-  client.publish(final);
-  assert.deepEqual(client.captions('mine'), [['Spoken in Vietnamese · You', 'Được.', '']]);
-  stream.onerror();
+  client.stream.onerror();
   startStream(client, final);
   await client.respond(sources);
-  assert.equal(client.filter('other').checked, false);
-  assert.equal(client.filter('mine').checked, false);
-  client.change(client.filter('other'), true);
-  assert.deepEqual(client.captions('other'), [spokenItalian, ['Translated from Vietnamese · You', 'Va bene.', '']]);
+  assert.deepEqual(client.captions('shared'), [
+    ['Translated from Italian · Other speaker', 'Thursday.', ''],
+    ['Translated from Vietnamese · You', 'Okay.', ''],
+  ]);
+  assert.deepEqual(client.captions('other'), [['Spoken in Italian · Other speaker', 'Giovedì.', '']]);
   assert.deepEqual(client.captions('mine'), [['Spoken in Vietnamese · You', 'Được.', '']]);
 });
 
@@ -449,7 +463,7 @@ test('starts using local setup after idle updates and stops with a downloadable 
   assert.deepEqual(nodes.board.children.filter((pane) => !pane.hidden).map((pane) => pane.dataset.lang), ['en', 'it', 'en']);
   client.click(nodes.action);
   const chosen = {
-    allowed: ['it', 'en'], panes: ['it', 'en'], lock: 'en', mode: 'hybrid',
+    allowed: ['it', 'en'], panes: ['it', 'en'], shared: 'en', lock: 'en', mode: 'hybrid',
   };
   assert.deepEqual(calls.at(-1), {
     url: '/api/start', body: {...chosen, source: 'clip:en', device: 'cpu', debug: true},
@@ -577,7 +591,7 @@ test('finds a newly connected microphone after healthy discovery and preserves s
   client.click(nodes.action);
   assert.deepEqual(calls.at(-1), {
     url: '/api/start',
-    body: {source: 'pulse:mic', allowed: ['it', 'en'], panes: ['it', 'en'], lock: 'en',
+    body: {source: 'pulse:mic', allowed: ['it', 'en'], panes: ['it', 'en'], shared: 'en', lock: 'en',
       mode: 'hybrid', device: 'cpu', debug: true},
   });
 });
@@ -817,32 +831,26 @@ test('observes only English revisions painted on a visible, connected page', asy
   assert.deepEqual(captionReceipts(client), [receipt]);
 });
 
-test('observes English when either matching role shows it and skips hidden translations', async () => {
+test('observes English translations from the shared pane and spoken English from a speaker pane', async () => {
   const client = browser();
   await client.respond(sources);
   const englishSpeaker = {...options, allowed: ['it', 'en'], panes: ['it', 'en']};
   startStream(client, captionSnapshot(1, {options: englishSpeaker}));
-  client.change(client.filter('mine'), false);
   assert.equal(client.captions('mine').length, 0);
-  client.pane('mine').children[1].getBoundingClientRect = () => ({...viewport, top: 800, bottom: 1400});
   client.frame();
   client.frame();
   assert.deepEqual(captionReceipts(client).map(({revision}) => revision), [1]);
   await client.respond({accepted: true});
 
-  client.publish(captionSnapshot(2, {options: englishSpeaker, state: 'finished'}));
-  client.change(client.nodes['shared-language'], 'it');
-  client.click(client.nodes.action);
-  await client.respond(captionSnapshot(3, {options: englishSpeaker, run: 'next-run'}));
-  client.pane('mine').children[1].getBoundingClientRect = () => viewport;
-  client.change(client.filter('mine'), false);
+  client.publish(captionSnapshot(2, {
+    options: {...englishSpeaker, shared: 'it'},
+    paragraphs: [{lang: 'en', start: 0, texts: {en: 'Thursday.', it: 'Giovedì.'}}],
+    english_publications: [{revision: 2, paragraph: 0, final: true, offset: 0, length: 9}],
+  }));
+  assert.deepEqual(client.captions('mine'), [['Spoken in English · You', 'Thursday.', '']]);
   client.frame();
   client.frame();
-  assert.deepEqual(captionReceipts(client).map(({revision}) => revision), [1]);
-  client.change(client.filter('mine'), true);
-  client.frame();
-  client.frame();
-  assert.deepEqual(captionReceipts(client).map(({revision}) => revision), [1, 3]);
+  assert.deepEqual(captionReceipts(client).map(({revision}) => revision), [1, 2]);
   await client.respond({accepted: true});
 });
 

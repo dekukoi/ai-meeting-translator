@@ -89,7 +89,7 @@ class HttpContractTests(MeetingTestCase):
         self.assertEqual(self.event_state(), idle)
         self.assertEqual(self.request("/api/transcript")[0], 404)
 
-        options = {"allowed": ["it", "vi"], "panes": ["en"], "lock": None, "mode": "hybrid"}
+        options = {"allowed": ["it", "vi"], "panes": ["it", "vi"], "shared": "it", "lock": None, "mode": "hybrid"}
         self.json_response("/api/start", {"source": "missing", **options}, status=400)
         started = self.json_response("/api/start", {"source": "clip:it", "device": "cpu", **options})
         self.assertEqual(started["source"], "clip:it")
@@ -99,6 +99,7 @@ class HttpContractTests(MeetingTestCase):
 
         run = started["run"]
         self.json_response("/api/config", {"run": "stale", **options}, status=400)
+        self.json_response("/api/config", {"run": run, **options, "shared": "vi"}, status=400)
         self.json_response("/api/stop", {"run": "stale"}, status=400)
         self.assertEqual(self.json_response("/api/state")["run"], run)
         locked_options = {**options, "lock": "vi"}
@@ -114,11 +115,11 @@ class HttpContractTests(MeetingTestCase):
         finished = self.event_state()
         self.assertEqual(finished["run"], run)
         self.assertIsNone(finished["draft"])
-        self.assertEqual(finished["paragraphs"][0]["texts"]["en"], "en(vi 1000 final)")
+        self.assertEqual(finished["paragraphs"][0]["texts"], {"vi": "vi 1000 final", "it": "it(vi 1000 final)"})
         status, headers, data = self.request("/api/transcript")
         self.assertEqual(status, 200)
         self.assertIn(b"content-type: text/markdown", headers)
-        self.assertIn(b"en(vi 1000 final)", data)
+        self.assertIn(b"it(vi 1000 final)", data)
         self.assertNotIn(b"draft", data)
 
     def test_start_response_identifies_its_run_even_if_another_run_has_started(self):
@@ -139,15 +140,16 @@ class HttpContractTests(MeetingTestCase):
         with patch.object(self.meeting, "start", side_effect=start_and_replace):
             response = self.json_response("/api/start", {"source": "clip:it", **options})
         self.assertEqual(response["run"], runs[0])
+        self.assertEqual(response["options"]["shared"], "en")
         self.assertNotEqual(response["run"], self.event_state()["run"])
 
     def test_debug_caption_observations_validate_publications_and_survive_stop(self):
         run = self.start(debug=True)["run"]
         page = "c023ae10-7fc2-4fc1-9a74-ad62d89b088b"
         self.capture.send((1000, 10))
-        draft = self.until(lambda state: state["draft"] and "vi" in state["draft"]["texts"])
+        draft = self.until(lambda state: state["draft"] and "en" in state["draft"]["texts"])
         marker, = draft["english_publications"]
-        self.assertEqual(marker, {"revision": draft["revision"] - 1, "start": 0.0, "end": 1.0,
+        self.assertEqual(marker, {"revision": draft["revision"], "start": 0.0, "end": 1.0,
                                   "final": False, "paragraph": None, "offset": 0,
                                   "length": len(draft["draft"]["texts"]["en"])})
 

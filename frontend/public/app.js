@@ -6,8 +6,6 @@ const languages = {
 const order = Object.keys(languages);
 const roleLabels = {shared: 'Shared', other: 'Other speaker', mine: 'You'};
 const defaultRoles = {other: 'it', shared: 'en', mine: 'vi'};
-const defaultTranslations = {other: true, mine: true};
-const presentationKey = 'meeting-caption-presentation';
 const languageOptions = order.map((id) => ({id, label: languages[id].option}));
 const activeStates = ['loading', 'listening', 'stopping'];
 const statusLabels = {
@@ -71,28 +69,19 @@ const panes = Object.entries(roleLabels).map(([role, name]) => {
   const heading = element('h3');
   title.append(heading, element('p', 'pane-role', name));
   header.append(title);
-  let filter;
-  if (role !== 'shared') {
-    filter = element('input');
-    filter.type = 'checkbox';
-    const label = element('label', 'translation-filter');
-    label.append(filter, element('span', '', 'Translations'));
-    header.append(label);
-  }
   const feed = element('div', 'feed');
   feed.tabIndex = 0;
   const empty = element('p', 'empty');
   feed.append(empty);
   pane.append(header, feed);
   board.append(pane);
-  return {role, pane, heading, filter, feed, empty, rows: []};
+  return {role, pane, heading, feed, empty, rows: []};
 });
 
 let settings = {
-  source: audioKinds.desktop.automatic, allowed: ['it', 'vi'], panes: [...order], lock: null, mode: 'live',
+  source: audioKinds.desktop.automatic, allowed: ['it', 'vi'], panes: [...order], shared: 'en', lock: null, mode: 'live',
   roles: defaultRoles,
 };
-let presentation;
 const savedDevices = {};
 let openPanel = 'setup';
 let focusAfterStop = false;
@@ -157,35 +146,15 @@ function captionParagraphs() {
   return paragraphs;
 }
 
-function rolesForRun({run, options}) {
+function rolesForRun({options}) {
   const [first, second] = options.allowed;
-  const selectedShared = presentation?.run === run ? presentation.shared : null;
-  const shared = options.panes.includes(selectedShared) ? selectedShared : 'en';
-  return {other: second ? first : null, shared, mine: second ?? first};
-}
-
-function loadPresentation(run) {
-  try {
-    const saved = JSON.parse(sessionStorage.getItem(presentationKey));
-    if (saved?.run === run) return saved;
-  } catch {
-    // The current tab can still render captions when storage is unavailable.
-  }
-}
-
-function savePresentation(next) {
-  presentation = next;
-  try {
-    sessionStorage.setItem(presentationKey, JSON.stringify(next));
-  } catch {
-    // Keep the current preferences in memory.
-  }
+  return {other: second ? first : null, shared: options.shared ?? defaultRoles.shared, mine: second ?? first};
 }
 
 function optionsForRoles(options, roles) {
   const allowed = [roles.other, roles.mine].filter(Boolean);
   return {
-    allowed, panes: order.filter((lang) => lang === 'en' || Object.values(roles).includes(lang)),
+    allowed, panes: order.filter((lang) => lang === roles.shared || allowed.includes(lang)), shared: roles.shared,
     lock: allowed.includes(options.lock) ? options.lock : null,
     mode: options.mode,
   };
@@ -193,9 +162,8 @@ function optionsForRoles(options, roles) {
 
 function renderCaptions(options, roles) {
   const paragraphs = captionParagraphs();
-  const translations = presentation?.run === state?.run ? presentation?.translations : null;
   englishPanes = [];
-  for (const {role, pane, heading, filter, feed, empty, rows} of panes) {
+  for (const {role, pane, heading, feed, empty, rows} of panes) {
     const lang = roles[role];
     const follow = pane.hidden || feed.scrollHeight - feed.clientHeight - feed.scrollTop < 24;
     pane.hidden = !options.panes.includes(lang);
@@ -205,11 +173,6 @@ function renderCaptions(options, roles) {
     setText(heading, languages[lang].name);
     pane.setAttribute('aria-label', `${roleLabels[role]} · ${languages[lang].option}`);
     feed.setAttribute('aria-label', `${roleLabels[role]} · ${languages[lang].option} captions`);
-    if (filter) {
-      filter.checked = translations?.[role] ?? true;
-      filter.disabled = !state?.run;
-      filter.setAttribute('aria-label', `Show translations in ${languages[lang].option} · ${roleLabels[role]}`);
-    }
     const english = lang === 'en' && state?.english_publications?.length
       ? {feed, finals: [], draft: null, draftOffset: 0} : null;
     if (english) englishPanes.push(english);
@@ -217,7 +180,7 @@ function renderCaptions(options, roles) {
     let count = 0;
     for (const [index, paragraph] of paragraphs.entries()) {
       const spoken = paragraph.lang === lang;
-      if (!spoken && filter && !filter.checked) continue;
+      if (!spoken && role !== 'shared') continue;
       const final = paragraph.texts[lang] ?? '';
       const draft = paragraph.draft?.[lang] ?? '';
       if (!final && !draft) continue;
@@ -496,7 +459,6 @@ function chooseAvailableSetupSource() {
 
 function receiveState(next, fresh = false) {
   if (!fresh && state && next.revision < state.revision) return;
-  if (next.run !== state?.run && next.run !== presentation?.run) presentation = loadPresentation(next.run);
   const newCapture = next.capture_source && next.capture_source !== state?.capture_source;
   const active = activeStates.includes(next.state);
   const wasActive = activeStates.includes(state?.state);
@@ -582,9 +544,6 @@ async function request(operation, body) {
     });
     if (operation.action === 'start' && (state?.run === operation.run || state?.run === next.run)) {
       startedRun = next.run;
-      const translations = presentation?.run === next.run ? presentation.translations : defaultTranslations;
-      savePresentation({run: next.run, shared: operation.shared, translations});
-      if (state?.run === next.run) settings.roles = rolesForRun(state);
     }
     if (connection === streamConnection) receiveState(next);
   } catch (failure) {
@@ -641,16 +600,6 @@ for (const [role, select] of Object.entries(languageSelects)) {
     changeOptions({...optionsForRoles(settings, roles), roles});
   });
 }
-for (const {role, filter} of panes) {
-  filter?.addEventListener('change', () => {
-    const translations = presentation?.run === state.run ? presentation.translations : defaultTranslations;
-    savePresentation({
-      run: state.run, shared: rolesForRun(state).shared,
-      translations: {...translations, [role]: filter.checked},
-    });
-    render();
-  });
-}
 lock.addEventListener('change', () => changeOptions({lock: lock.value || null}));
 mode.addEventListener('change', () => changeOptions({mode: mode.value}));
 document.addEventListener('keydown', (event) => {
@@ -674,7 +623,7 @@ openCaptions.addEventListener('click', () => {
 action.addEventListener('click', () => {
   sourceToRestore = undefined;
   const options = optionsForRoles(settings, settings.roles);
-  request({action: 'start', run: state?.run, shared: settings.roles.shared},
+  request({action: 'start', run: state?.run},
     {...options, source: settings.source, device: device.value, debug: true});
 });
 stop.addEventListener('click', () => {

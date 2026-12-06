@@ -17,6 +17,7 @@ class Options:
     panes: tuple
     lock: str | None
     mode: str
+    shared: str = "en"
 
     @classmethod
     def parse(cls, data):
@@ -28,14 +29,15 @@ class Options:
                 raise ValueError("Choose Italian, English or Vietnamese")
             if len(items) != len(set(items)):
                 raise ValueError("Each language may be selected once")
-        if not 1 <= len(allowed) <= 2 or "en" not in panes:
-            raise ValueError("Choose one or two spoken languages and keep the English pane visible")
+        shared = data.get("shared", "en")
+        if not 1 <= len(allowed) <= 2 or shared not in panes:
+            raise ValueError("Choose one or two spoken languages and keep the shared pane visible")
         lock, mode = data.get("lock"), data.get("mode")
         if lock is not None and lock not in allowed:
             raise ValueError("Lock to one of the selected spoken languages")
         if mode not in ("live", "hybrid"):
             raise ValueError("Choose live or hybrid captions")
-        return cls(tuple(allowed), tuple(panes), lock, mode)
+        return cls(tuple(allowed), tuple(panes), lock, mode, shared)
 
 
 def choose_language(scores, allowed, previous, lock):
@@ -44,7 +46,10 @@ def choose_language(scores, allowed, previous, lock):
     if len(allowed) == 1:
         return allowed[0], "only allowed language"
     best = max(allowed, key=lambda lang: scores[lang])
-    if previous in allowed and scores[best] - scores[previous] < 0.15:
+    # Whisper scores include languages outside the meeting. Apply the margin
+    # to the share of probability assigned to the allowed languages.
+    allowed_total = sum(scores[lang] for lang in allowed)
+    if previous in allowed and scores[best] - scores[previous] <= 0.15 * allowed_total:
         return previous, "ambiguous, retained language turn"
     return best, "highest allowed score"
 

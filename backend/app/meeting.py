@@ -90,6 +90,8 @@ class Meeting:
                 raise ValueError("The meeting is no longer listening")
             if self.options.allowed != options.allowed:
                 raise ValueError("Choose spoken languages before starting the meeting")
+            if self.options.shared != options.shared:
+                raise ValueError("Choose the shared language before starting the meeting")
             if options == self.options:
                 return
             previous = self.options
@@ -227,16 +229,13 @@ class Meeting:
 
         if not publish("recognition", text, scores=scores, reason=reason):
             return
-        if text and (chunk.final or options.mode == "live"):
-            targets = [code for code in ("en", *options.panes) if code != lang]
-            for target in dict.fromkeys(targets):
-                with self.cv:
-                    if not current():
-                        return
-                source = lang if target == "en" else "en"
-                texts[target] = model.translate(texts[source], source, target)
-                if not publish("translation", texts[target], target=target):
+        target = options.shared
+        if text and lang != target and (chunk.final or options.mode == "live"):
+            with self.cv:
+                if not current():
                     return
+            texts[target] = model.translate(text, lang, target)
+            publish("translation", texts[target], target=target)
 
     def _mark_english(self, caption, timing):
         marker = {**timing, "revision": self.revision, "paragraph": None, "offset": 0,

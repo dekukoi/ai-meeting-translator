@@ -1,6 +1,6 @@
 # AI meeting translator
 
-Run live Italian, English, and Vietnamese captions from a single audio source on your laptop. Choose the spoken languages and the language for the shared caption pane. English serves as the translation pivot for Italian ↔ Vietnamese.
+Run live Italian, English, and Vietnamese captions from a single audio source on your laptop. Choose the spoken languages and one shared language. The app transcribes each speaker and translates directly into the shared language when needed.
 
 ## Run the app in demo mode
 

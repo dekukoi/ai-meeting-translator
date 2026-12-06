@@ -290,15 +290,6 @@ summary { cursor: pointer; color: var(--muted); }
 }
 .pane-header h2, .pane-header h3 { font-size: 16px; line-height: 1.25; }
 .pane-role { font-size: 12px; }
-.translation-filter {
-  display: inline-flex;
-  align-items: center;
-  min-height: 32px;
-  gap: 4px;
-  font-size: 13px;
-  cursor: pointer;
-}
-.translation-filter input { accent-color: var(--role-ink); }
 .feed {
   height: clamp(220px, 54vh, 660px);
   overflow: auto;

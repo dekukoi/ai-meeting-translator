@@ -47,42 +47,35 @@ class RuntimeResilienceTest(unittest.TestCase):
         self.assertIsNotNone(state["export"])
         return (meeting.directory.parent / state["export"]).read_text(encoding="utf8")
 
-    def test_final_source_and_english_publish_before_the_next_translation(self):
+    def test_final_source_then_shared_translation_publish_in_order(self):
         english_started, release_english = Event(), Event()
-        side_started, release_side = Event(), Event()
         self.addCleanup(release_english.set)
-        self.addCleanup(release_side.set)
 
         class Models:
             def recognize(self, chunk, options, previous):
                 return "it", "italiano", {"it": 0.9, "vi": 0.1}, "highest score"
 
             def translate(self, text, source, target):
-                if target == "en":
-                    english_started.set()
-                    wait(release_english)
-                    return "English"
-                side_started.set()
-                wait(release_side)
-                return "tiếng Việt"
+                if (source, target) != ("it", "en"):
+                    raise AssertionError("Expected a single translation into the shared language")
+                english_started.set()
+                wait(release_english)
+                return "English"
 
         meeting = self.start(lambda source, stop: iter((SPEECH,)), Models(), debug=True)
         wait(english_started)
         source = meeting.snapshot()
         self.assertEqual(source["paragraphs"], [{"lang": "it", "start": 0.0, "texts": {"it": "italiano"}}])
         release_english.set()
-        wait(side_started)
-        english = meeting.snapshot()
-        self.assertEqual(english["paragraphs"][0]["texts"], {"it": "italiano", "en": "English"})
-        release_side.set()
         end = self.complete(meeting)
         self.assertEqual(end["state"], "finished")
-        self.assertEqual(end["paragraphs"][0]["texts"], {"it": "italiano", "en": "English", "vi": "tiếng Việt"})
+        self.assertEqual(end["paragraphs"][0]["texts"], {"it": "italiano", "en": "English"})
         events = self.events(meeting, end)
         capture = next(event for event in events if event["event"] == "capture_start")
         publications = [event for event in events if "presented" in event]
-        self.assertEqual([event["text"] for event in publications], ["italiano", "English", "tiếng Việt"])
-        self.assertEqual([event["revision"] for event in publications[:2]], [source["revision"], english["revision"]])
+        self.assertEqual([event["text"] for event in publications], ["italiano", "English"])
+        self.assertEqual(publications[0]["revision"], source["revision"])
+        self.assertGreater(publications[1]["revision"], publications[0]["revision"])
         for event in publications:
             self.assertEqual((event["start"], event["end"], event["language"], event["final"]), (0.0, 0.1, "it", True))
             self.assertGreaterEqual(event["presented"], capture["elapsed"])
@@ -90,46 +83,43 @@ class RuntimeResilienceTest(unittest.TestCase):
         self.assertEqual(sorted(event["presented"] for event in publications), [event["presented"] for event in publications])
 
     def test_translation_failure_retains_final_text_and_joins_capture(self):
-        for failing_target in ("en", "vi"):
-            with self.subTest(failing_target=failing_target):
-                calls = []
-                capture_closed = Event()
+        calls = []
+        capture_closed = Event()
 
-                def frames(source, stop):
-                    calls.append(source)
-                    try:
-                        yield SPEECH
-                        yield from [SILENCE] * 6
-                        yield SPEECH
-                        yield from [SILENCE] * 6
-                        wait(stop)
-                    finally:
-                        capture_closed.set()
+        def frames(source, stop):
+            calls.append(source)
+            try:
+                yield SPEECH
+                yield from [SILENCE] * 6
+                yield SPEECH
+                yield from [SILENCE] * 6
+                wait(stop)
+            finally:
+                capture_closed.set()
 
-                class Models:
-                    def recognize(self, chunk, options, previous):
-                        return "it", "Primo" if chunk.start == 0 else "Secondo", {}, "test language"
+        class Models:
+            def recognize(self, chunk, options, previous):
+                return "it", "Primo" if chunk.start == 0 else "Secondo", {}, "test language"
 
-                    def translate(self, text, source, target):
-                        if target == failing_target and text.startswith("Secondo"):
-                            raise RuntimeError("Translation failed")
-                        return f"{text} {target}"
+            def translate(self, text, source, target):
+                if text.startswith("Secondo"):
+                    raise RuntimeError("Translation failed")
+                return f"{text} {target}"
 
-                meeting = self.start(frames, Models())
-                end = self.complete(meeting)
-                self.assertEqual((end["state"], end["detail"]), ("error", "Translation failed"))
-                self.assertTrue(capture_closed.is_set())
-                self.assertEqual(calls, ["test"])
-                english = "Primo en" + (" Secondo en" if failing_target == "vi" else "")
-                expected = {"it": "Primo Secondo", "en": english, "vi": "Primo en vi"}
-                self.assertEqual(end["paragraphs"], [{"lang": "it", "start": 0.0, "texts": expected}])
-                transcript = self.transcript(meeting, end)
-                for line in expected.values():
-                    self.assertIn(f"\n{line}\n", transcript)
-                events = self.events(meeting, end)
-                self.assertEqual(sum(event["event"] == "capture_start" for event in events), 1)
-                self.assertEqual([event["event"] for event in events[-2:]], ["error", "stop"])
-                self.assertFalse(any("text" in event for event in events))
+        meeting = self.start(frames, Models())
+        end = self.complete(meeting)
+        self.assertEqual((end["state"], end["detail"]), ("error", "Translation failed"))
+        self.assertTrue(capture_closed.is_set())
+        self.assertEqual(calls, ["test"])
+        expected = {"it": "Primo Secondo", "en": "Primo en"}
+        self.assertEqual(end["paragraphs"], [{"lang": "it", "start": 0.0, "texts": expected}])
+        transcript = self.transcript(meeting, end)
+        for line in expected.values():
+            self.assertIn(f"\n{line}\n", transcript)
+        events = self.events(meeting, end)
+        self.assertEqual(sum(event["event"] == "capture_start" for event in events), 1)
+        self.assertEqual([event["event"] for event in events[-2:]], ["error", "stop"])
+        self.assertFalse(any("text" in event for event in events))
 
     def test_latest_queued_draft_uses_current_configuration_and_stop_drains_final(self):
         final_started, release_final = Event(), Event()
@@ -185,7 +175,7 @@ class RuntimeResilienceTest(unittest.TestCase):
         changes = [event for event in events if event["event"] == "configure"]
         self.assertEqual(len(changes), 1)
         self.assertEqual(changes[0]["previous"]["mode"], "live")
-        self.assertEqual(changes[0]["options"], {"allowed": ["it", "vi"], "panes": ["en", "vi"], "lock": "vi", "mode": "hybrid"})
+        self.assertEqual(changes[0]["options"], {"allowed": ["it", "vi"], "panes": ["en", "vi"], "lock": "vi", "mode": "hybrid", "shared": "en"})
         stale = [event for event in events if event["event"] == "translation" and not event["final"]]
         self.assertEqual(len(stale), 1)
         self.assertNotIn("presented", stale[0])
@@ -228,7 +218,7 @@ class RuntimeResilienceTest(unittest.TestCase):
         self.assertEqual(captured, list(range(MAX_QUEUED_FINALS + 1)))
         self.assertEqual(recognized, [index * 7 * FRAME_SAMPLES for index in captured])
         combined = " ".join(map(str, recognized))
-        self.assertEqual(end["paragraphs"][0]["texts"], {"it": combined, "en": combined, "vi": combined})
+        self.assertEqual(end["paragraphs"][0]["texts"], {"it": combined, "en": combined})
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ Run `python3 -m backend.app` from the repository root and open [the meeting page
 
 ## Read live captions
 
-On desktop the wider shared pane sits between **Other speaker** and **You**. On a phone the shared pane appears first. Each caption identifies the language spoken and whether you are reading the transcript or a translation. Clear **Translations** in either speaker pane to see only its source text. Select it again to restore the translations already received.
+On desktop the wider shared pane sits between **Other speaker** and **You**. On a phone the shared pane appears first. Each speaker pane shows the original speech in that speaker’s language. The shared pane shows both speakers in the selected shared language. Speech already in that language appears there directly. All tabs use the same shared language for the meeting.
 
 Open **Caption settings** to change translation timing or language lock during a meeting. **While people speak** shows draft translations that can change. **After each speech chunk** shows the draft transcript and translates when the chunk ends. Consecutive chunks in one language share a caption paragraph. A language change starts a new paragraph.
 

@@ -70,6 +70,9 @@ class CaptionModels:
             scores = {"it": 0.1, "vi": 0.9}
         elif marker == 3000:
             scores = {"it": 0.45, "vi": 0.55}
+        elif marker == 4000:
+            # The mixed-input run repeatedly favored Italian among the allowed languages.
+            scores = {"it": 0.005455152, "vi": 0.000892134}
         lang, reason = choose_language(scores, options.allowed, previous, options.lock)
         stage = "final" if chunk.final else f"draft-{len(levels)}"
         self.recognitions.append((lang, marker, stage, reason))
@@ -126,6 +129,19 @@ class MeetingTestCase(unittest.TestCase):
 
 
 class MeetingLifecycleTests(MeetingTestCase):
+    def test_switches_to_italian_when_italian_clearly_leads_the_allowed_scores(self):
+        self.start(source="desktop-and-mic")
+        self.capture.send((2000, 3), (0, 6))
+        self.until(lambda state: state["paragraphs"] and "en" in state["paragraphs"][0]["texts"])
+
+        self.capture.send((4000, 10))
+        draft = self.until(lambda state: state["draft"] and "en" in state["draft"]["texts"])["draft"]
+        self.assertEqual(draft["texts"], {"it": "it 4000 draft-10", "en": "en(it 4000 draft-10)"})
+        self.capture.close()
+        state = self.terminal()
+        self.assertEqual([p["lang"] for p in state["paragraphs"]], ["vi", "it"])
+        self.assertEqual(state["paragraphs"][1]["texts"]["en"], "en(it 4000 final)")
+
     def test_samples_use_local_model_boundary_and_demo_uses_scripted_captions(self):
         self.meeting = Meeting(self.directory, self.capture)
         with patch("backend.app.meeting.LocalModels", return_value=self.model) as local_model:
@@ -160,16 +176,20 @@ class MeetingLifecycleTests(MeetingTestCase):
         self.assertEqual([p["texts"]["en"] for p in paragraphs], [
             "en(it 1000 final) en(it 3000 final)", "en(vi 2000 final)", "en(it 1000 final)",
         ])
-        self.assertEqual(paragraphs[0]["texts"]["vi"], "vi(en(it 1000 final)) vi(en(it 3000 final))")
-        self.assertEqual(paragraphs[1]["texts"]["it"], "it(en(vi 2000 final))")
-        self.assertEqual(len(self.model.translations), 8)
+        self.assertEqual([set(p["texts"]) for p in paragraphs], [
+            {"it", "en"}, {"vi", "en"}, {"it", "en"},
+        ])
+        self.assertEqual(self.model.translations, [
+            ("it 1000 final", "it", "en"), ("it 3000 final", "it", "en"),
+            ("vi 2000 final", "vi", "en"), ("it 1000 final", "it", "en"),
+        ])
         self.assertEqual([p["start"] for p in paragraphs], [0, 1.8, 2.7])
 
         transcript = (self.directory.parent / state["export"]).read_text(encoding="utf-8")
         headings = [line for line in transcript.splitlines() if line.startswith("## ")]
         self.assertEqual(headings, ["## 00:00 · Italiano", "## 00:01 · Tiếng Việt", "## 00:02 · Italiano"])
         self.assertIn("it 1000 final it 3000 final", transcript)
-        self.assertIn("it(en(vi 2000 final))", transcript)
+        self.assertIn("en(vi 2000 final)", transcript)
 
         events = self.events(state)
         recognition = [event for event in events if event["event"] == "recognition"]
@@ -183,19 +203,19 @@ class MeetingLifecycleTests(MeetingTestCase):
         run = state["run"]
         self.capture.send((1000, 3), (0, 6))
         previous = self.until(lambda state: state["paragraphs"] and
-                              "vi" in state["paragraphs"][0]["texts"])["paragraphs"]
+                              "en" in state["paragraphs"][0]["texts"])["paragraphs"]
 
         self.capture.send((1000, 10))
-        first = self.until(lambda state: state["draft"] and "vi" in state["draft"]["texts"])["draft"]
+        first = self.until(lambda state: state["draft"] and "en" in state["draft"]["texts"])["draft"]
         self.assertEqual(first["texts"], {
-            "it": "it 1000 draft-10", "en": "en(it 1000 draft-10)", "vi": "vi(en(it 1000 draft-10))",
+            "it": "it 1000 draft-10", "en": "en(it 1000 draft-10)",
         })
         self.capture.send((1000, 10))
         second = self.until(lambda state: state["draft"] and
-                            state["draft"]["texts"].get("vi") == "vi(en(it 1000 draft-20))")["draft"]
+                            state["draft"]["texts"].get("en") == "en(it 1000 draft-20)")["draft"]
         self.assertEqual(second["start"], first["start"])
         self.assertEqual(second["texts"], {
-            "it": "it 1000 draft-20", "en": "en(it 1000 draft-20)", "vi": "vi(en(it 1000 draft-20))",
+            "it": "it 1000 draft-20", "en": "en(it 1000 draft-20)",
         })
 
         self.model.block_text = "it 1000 draft-30"
@@ -206,13 +226,16 @@ class MeetingLifecycleTests(MeetingTestCase):
         self.capture.send((1000, 1))
         self.model.release_translation.set()
         locked = self.until(lambda state: state["draft"] and state["draft"]["lang"] == "vi" and
-                            "it" in state["draft"]["texts"])
+                            "en" in state["draft"]["texts"])
         self.assertEqual(locked["draft"]["start"], first["start"])
         self.assertEqual(locked["draft"]["texts"], {
-            "vi": "vi 1000 draft-30", "en": "en(vi 1000 draft-30)", "it": "it(en(vi 1000 draft-30))",
+            "vi": "vi 1000 draft-30", "en": "en(vi 1000 draft-30)",
         })
         self.assertEqual(locked["paragraphs"], previous)
-        self.assertNotIn(("en(it 1000 draft-30)", "en", "vi"), self.model.translations)
+        stale = [event for event in self.events(locked) if event["event"] == "translation"
+                 and event["language"] == "it" and event["end"] == 3.9]
+        self.assertEqual(len(stale), 1)
+        self.assertNotIn("presented", stale[0])
         self.meeting.stop(run)
         state = self.terminal()
         self.assertEqual(state["state"], "finished")
@@ -220,6 +243,22 @@ class MeetingLifecycleTests(MeetingTestCase):
         self.assertIsNone(state["draft"])
         self.assertEqual(state["paragraphs"][0], previous[0])
         self.assertEqual(state["paragraphs"][1]["texts"]["en"], "en(vi 1000 final)")
+
+    def test_shared_language_is_the_only_target_and_passes_through_when_spoken(self):
+        self.start(Options(OPTIONS.allowed, ("it", "vi"), None, "live", shared="it"))
+        self.capture.send((2000, 10))
+        draft = self.until(lambda state: state["draft"] and "it" in state["draft"]["texts"])["draft"]
+        self.assertEqual(draft["texts"], {"vi": "vi 2000 draft-10", "it": "it(vi 2000 draft-10)"})
+        self.capture.send((0, 6), (1000, 3))
+        self.capture.close()
+        end = self.terminal()
+        self.assertEqual(end["state"], "finished")
+        self.assertEqual([p["texts"] for p in end["paragraphs"]], [
+            {"vi": "vi 2000 final", "it": "it(vi 2000 final)"}, {"it": "it 1000 final"},
+        ])
+        self.assertEqual(self.model.translations, [
+            ("vi 2000 draft-10", "vi", "it"), ("vi 2000 final", "vi", "it"),
+        ])
 
     def test_hybrid_publishes_only_the_source_until_stop_finalizes(self):
         state = self.start(Options(("vi",), ("en",), None, "hybrid"), source="pulse:fixture", debug=True)

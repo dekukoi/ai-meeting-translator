@@ -52,3 +52,16 @@ python3 eval_asr.py --model models/whisper --local-files-only --device cpu
 ```
 
 Select **CPU** under **Advanced setup → Recognition device** to run the meeting pipeline without NVIDIA CUDA. See the [backend guide](../backend/README.md) for recording and live-capture dependencies.
+
+## Run recognition on NVIDIA
+
+Run `nvidia-smi` in the terminal that will start the meeting server. A GPU listed there confirms driver access. If the app reports that `libcublas.so.12` is missing, make the CUDA 12 runtime libraries visible when launching the server. See the [faster-whisper GPU requirements](https://github.com/SYSTRAN/faster-whisper#gpu).
+
+On the tested Linux laptop, an existing Ollama installation provided compatible CUDA 12 libraries. If that directory exists on your machine, start the server with:
+
+```sh
+LD_LIBRARY_PATH="/usr/local/lib/ollama/cuda_v12${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  .venv/bin/python -m backend.app
+```
+
+Select **NVIDIA GPU** under **Advanced setup → Recognition device** and start a sample recording to verify inference. The selector puts Whisper recognition on the GPU. Translation still uses the CPU.
