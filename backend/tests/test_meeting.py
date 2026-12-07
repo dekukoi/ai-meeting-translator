@@ -40,9 +40,11 @@ class Capture:
         finally:
             self.closed.set()
 
-    def send(self, *batches):
+    def send(self, *batches, input=None):
         frames = [pack("<h", level) * (FRAME_BYTES // 2)
                   for level, count in batches for _ in range(count)]
+        if input is not None:
+            frames = [(input, pcm) for pcm in frames]
         done = Event()
         self.commands.put((frames, done))
         if not done.wait(TIMEOUT):
@@ -129,8 +131,31 @@ class MeetingTestCase(unittest.TestCase):
 
 
 class MeetingLifecycleTests(MeetingTestCase):
+    def test_combined_capture_finalizes_microphone_while_desktop_speech_continues(self):
+        self.start(Options(("it", "en"), ("it", "en"), None, "live"),
+                   source="desktop-and-mic", debug=True)
+        self.capture.send((1000, 10), input="mic")
+        self.capture.send((2000, 10), input="desktop")
+        self.until(lambda state: {draft["input"] for draft in state.get("drafts", [])}
+                   == {"desktop", "mic"})
+
+        self.capture.send((0, 6), input="mic")
+        state = self.until(lambda state: state["paragraphs"] and
+                           "it" in state["paragraphs"][0]["texts"])
+        self.assertEqual(state["paragraphs"][0]["texts"],
+                         {"en": "en 1000 final", "it": "it(en 1000 final)"})
+        self.assertEqual([draft["input"] for draft in state["drafts"]], ["desktop"])
+        self.assertEqual({marker["input"] for marker in state["english_publications"]},
+                         {"desktop", "mic"})
+        self.capture.close()
+        state = self.terminal()
+        self.assertEqual(state["state"], "finished")
+        self.assertEqual(state["paragraphs"][1]["texts"],
+                         {"it": "it 2000 final", "en": "en(it 2000 final)"})
+        self.assertEqual(state["drafts"], [])
+
     def test_switches_to_italian_when_italian_clearly_leads_the_allowed_scores(self):
-        self.start(source="desktop-and-mic")
+        self.start()
         self.capture.send((2000, 3), (0, 6))
         self.until(lambda state: state["paragraphs"] and "en" in state["paragraphs"][0]["texts"])
 

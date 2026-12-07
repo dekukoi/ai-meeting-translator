@@ -9,6 +9,7 @@ LANGUAGES = {"it": "Italiano", "en": "English", "vi": "Tiếng Việt"}
 RATE = 16000
 FRAME_SAMPLES = 1600
 FRAME_BYTES = FRAME_SAMPLES * 2
+INPUT_ROLES = {"desktop": "Other speaker", "mic": "You"}
 
 
 @dataclass(frozen=True)
@@ -63,33 +64,31 @@ class Chunk:
 
 class Segmenter:
     """100 ms PCM frames, short pre-roll and bounded rolling speech chunks."""
-    def __init__(self, threshold=220):
-        self.threshold = threshold
+    def __init__(self, threshold=220, *, speech_detector=None, max_seconds=15):
+        self.is_speech = speech_detector if speech_detector is not None else lambda pcm: pcm_level(pcm) >= threshold
+        self.max_samples = RATE * max_seconds
         self.offset = 0
         self.preroll = deque(maxlen=2)
         self.audio = bytearray()
         self.start = self.quiet = self.since_update = 0
 
     def feed(self, pcm):
-        samples = array("h")
-        samples.frombytes(pcm)
-        if sys.byteorder != "little":
-            samples.byteswap()
-        if not samples:
+        sample_count = len(pcm) // 2
+        if not sample_count:
             return None
-        level = sqrt(sum(v * v for v in samples) / len(samples))
-        self.offset += len(samples)
+        speech = self.is_speech(pcm)
+        self.offset += sample_count
         if not self.audio:
-            if level < self.threshold:
+            if not speech:
                 self.preroll.append(pcm)
                 return None
             self.audio.extend(b"".join(self.preroll))
             self.preroll.clear()
-            self.start = self.offset - len(samples) - len(self.audio) // 2
+            self.start = self.offset - sample_count - len(self.audio) // 2
         self.audio.extend(pcm)
-        self.quiet = self.quiet + len(samples) if level < self.threshold else 0
-        self.since_update += len(samples)
-        if self.quiet >= RATE * 0.6 or len(self.audio) >= RATE * 2 * 15:
+        self.quiet = 0 if speech else self.quiet + sample_count
+        self.since_update += sample_count
+        if self.quiet >= RATE * 0.6 or len(self.audio) >= 2 * self.max_samples:
             return self.finish()
         if self.since_update >= RATE:
             self.since_update = 0
@@ -109,11 +108,19 @@ class Segmenter:
         return chunk
 
 
+def pcm_level(pcm):
+    samples = array("h", pcm)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return sqrt(sum(v * v for v in samples) / len(samples))
+
+
 @dataclass
 class Paragraph:
     lang: str
     start: int
     texts: dict = field(default_factory=dict)
+    input: str | None = None
 
     def append(self, texts):
         for lang, text in texts.items():
@@ -121,14 +128,20 @@ class Paragraph:
                 self.texts[lang] = (self.texts.get(lang, "") + " " + text).strip()
 
     def view(self):
-        return {"lang": self.lang, "start": self.start / RATE, "texts": dict(self.texts)}
+        view = {"lang": self.lang, "start": self.start / RATE, "texts": dict(self.texts)}
+        if self.input is not None:
+            view["input"] = self.input
+        return view
 
 
 def markdown(paragraphs, run_id):
     lines = ["# Meeting transcript", "", run_id, ""]
     for p in paragraphs:
         seconds = p.start // RATE
-        lines.extend([f"## {seconds // 60:02}:{seconds % 60:02} · {LANGUAGES[p.lang]}", ""])
+        heading = f"## {seconds // 60:02}:{seconds % 60:02} · {LANGUAGES[p.lang]}"
+        if p.input is not None:
+            heading += f" · {INPUT_ROLES[p.input]}"
+        lines.extend([heading, ""])
         for lang in (p.lang, *(code for code in LANGUAGES if code != p.lang)):
             if lang in p.texts:
                 lines.extend([f"**{LANGUAGES[lang]}**  ", p.texts[lang], ""])

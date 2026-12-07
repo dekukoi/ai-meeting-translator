@@ -57,7 +57,7 @@ function browser(devicePreferences = new Map()) {
     'model-setup', 'model-issue', 'use-demo',
     'audio-device', 'audio-device-field', 'audio-device-label', 'audio-device-note', 'active-source',
     'meeting-setup', 'caption-settings', 'open-setup', 'open-caption-settings', 'stop', 'timing-note',
-    'logging-note', 'other-language', 'shared-language', 'my-language',
+    'logging-note', 'other-language', 'shared-language', 'my-language', 'languages-note', 'lock-note',
   ].map((id) => [id, new Element(id)]));
   nodes.status.append(new Element('span'));
   nodes['logging-note'].textContent = 'Caption text is logged locally for evaluation.';
@@ -169,6 +169,53 @@ function startStream(client, state) {
   client.stream.onopen();
   client.publish(state);
 }
+
+test('offers combined capture when available and starts it as one meeting source', async () => {
+  const client = browser();
+  const {nodes, calls} = client;
+  const combined = {id: 'desktop-and-mic', label: 'Desktop Audio + Microphone'};
+  await client.respond({...sources, sources: [...sources.sources, combined]});
+  startStream(client, snapshot(0, 'idle'));
+  assert.equal(nodes.source.options.find(({value}) => value === combined.id).textContent, combined.label);
+  client.change(nodes.source, combined.id);
+  assert.equal(nodes['audio-device-field'].hidden, true);
+  assert.match(nodes['source-note'].textContent, /system default output and microphone/);
+  client.click(nodes.action);
+  assert.equal(calls.at(-1).body.source, combined.id);
+  await client.respond(snapshot(1, 'listening', {source: combined.id, capture_source: combined.id}));
+  assert.equal(nodes['active-source'].textContent, combined.label);
+});
+
+test('renders and observes both combined-input drafts in their speaker panes', async () => {
+  const client = browser();
+  const source = 'desktop-and-mic';
+  await client.respond({...sources, sources: [...sources.sources, {id: source, label: 'Desktop Audio + Microphone'}]});
+  startStream(client, snapshot(3, 'listening', {
+    source,
+    options: {...options, allowed: ['it', 'en'], panes: ['it', 'en']},
+    drafts: [
+      {input: 'mic', lang: 'en', start: 0, texts: {en: 'My words', it: 'Le mie parole'}},
+      {input: 'desktop', lang: 'it', start: 0.1, texts: {it: 'Buongiorno', en: 'Good morning'}},
+    ],
+    english_publications: [
+      {input: 'mic', final: false, revision: 2, offset: 0, length: 8},
+      {input: 'desktop', final: false, revision: 3, offset: 0, length: 12},
+    ],
+  }));
+  assert.deepEqual(client.captions('other'), [
+    ['Translated from English · You', '', 'Le mie parole'],
+    ['Spoken in Italian · Other speaker', '', 'Buongiorno'],
+  ]);
+  assert.deepEqual(client.captions('shared'), [
+    ['Spoken in English · You', '', 'My words'],
+    ['Translated from Italian · Other speaker', '', 'Good morning'],
+  ]);
+  assert.deepEqual(client.captions('mine'), [['Spoken in English · You', '', 'My words']]);
+  client.frame();
+  client.frame();
+  assert.deepEqual(client.calls.filter(({url}) => url === '/api/caption-observation')
+    .map(({body}) => body.revision).sort(), [2, 3]);
+});
 
 test('starts desktop audio on the system output by default and shows the current route', async () => {
   const client = browser();

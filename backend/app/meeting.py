@@ -1,6 +1,6 @@
 """Single local meeting. Audio capture continues while inference processes snapshots."""
 from collections import deque
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import json
 import re
@@ -8,9 +8,9 @@ from threading import Condition, Event, Thread
 from time import monotonic
 from uuid import uuid4
 
-from .audio import frames
-from .captions import Options, Paragraph, RATE, Segmenter, markdown
-from .engines import DemoModels, LocalModels, ROOT
+from .audio import COMBINED, frames
+from .captions import INPUT_ROLES, Options, Paragraph, RATE, Segmenter, markdown
+from .engines import DemoModels, LocalModels, ROOT, SpeechDetector
 
 MAX_QUEUED_FINALS = 16
 PAGE_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
@@ -28,7 +28,8 @@ class Meeting:
         self.run_id = None
         self.options = Options(("it", "vi"), ("it", "en", "vi"), None, "live")
         self.paragraphs = []
-        self.draft = self.export = None
+        self.drafts = {}
+        self.export = None
         self.capture_source = None
         self.source = "demo"
         self.debug = False
@@ -43,12 +44,12 @@ class Meeting:
                 self.cv.wait_for(lambda: self.revision != after, timeout)
             state = {"revision": self.revision, "run": self.run_id, "state": self.state,
                      "detail": self.detail, "options": asdict(self.options), "source": self.source,
-                     "paragraphs": [p.view() for p in self.paragraphs], "draft": self.draft,
+                     "paragraphs": [p.view() for p in self.paragraphs], "draft": self.drafts.get(None),
                      "export": self.export, "capture_source": self.capture_source}
+            if self.source == COMBINED:
+                state["drafts"] = list(self.drafts.values())
             if self.debug:
-                markers = list(self.final_english)
-                if self.draft_english is not None:
-                    markers.append(self.draft_english)
+                markers = [*self.final_english, *self.draft_english.values()]
                 state["english_publications"] = [dict(marker) for marker in markers]
             return state
 
@@ -61,18 +62,21 @@ class Meeting:
             self.source, self.options, self.debug = source, options, debug
             self.state, self.detail = "loading", "Preparing audio and models"
             self.stop_event = Event()
-            self.segmenter = Segmenter()
-            self.jobs = deque()
+            self.segmenters = {}
+            self.final_jobs = deque()
+            self.draft_jobs = {}
             self.paragraphs = []
-            self.draft = self.export = None
+            self.drafts.clear()
+            self.export = None
             self.final_english = []
-            self.draft_english = None
+            self.draft_english = {}
             self.english_revisions = set()
             self.browser_receipts = set()
             self.input_done = False
             self.capture_error = None
             self.generation = 0
-            self.open_start = None
+            self.open_starts = {}
+            self.previous_languages = {}
             self.started = monotonic()
             self.events = None
             self.pending_events = []
@@ -97,11 +101,10 @@ class Meeting:
             previous = self.options
             self.generation += 1
             self.options = options
-            self.draft = None
-            self.draft_english = None
-            current = self.segmenter.current()
-            if current:
-                self._queue(current)
+            self.drafts.clear()
+            self.draft_english.clear()
+            for audio_input, segmenter in self.segmenters.items():
+                self._queue(audio_input, segmenter.current())
             self.changed()
             self._log("configure", previous=asdict(previous), options=asdict(options),
                       revision=self.revision)
@@ -147,17 +150,20 @@ class Meeting:
             else:
                 print(json.dumps(record, ensure_ascii=False), file=self.events, flush=True)
 
-    def _queue(self, chunk):
+    def _queue(self, audio_input, chunk):
         if chunk is None:
             return
-        # A draft is always at the tail. Replace it without disturbing final jobs.
-        if self.jobs and not self.jobs[-1][0].final:
-            self.jobs.pop()
-        self.open_start = None if chunk.final else chunk.start
-        self.jobs.append((chunk, self.options, self.generation))
-        if chunk.final and len(self.jobs) >= MAX_QUEUED_FINALS and self.capture_error is None:
-            self.capture_error = "Inference fell behind capture. Try hybrid mode or a faster device."
-            self.stop_event.set()
+        job = (audio_input, chunk, self.options, self.generation)
+        if chunk.final:
+            self.open_starts.pop(audio_input, None)
+            self.draft_jobs.pop(audio_input, None)
+            self.final_jobs.append(job)
+            if len(self.final_jobs) >= MAX_QUEUED_FINALS and self.capture_error is None:
+                self.capture_error = "Inference fell behind capture. Try hybrid mode or a faster device."
+                self.stop_event.set()
+        else:
+            self.open_starts[audio_input] = chunk.start
+            self.draft_jobs[audio_input] = job
         self.cv.notify_all()
 
     def _capture_route(self, source):
@@ -175,9 +181,10 @@ class Meeting:
                 capture = frames(self.source, self.stop_event, on_route=self._capture_route)
             else:
                 capture = self.frame_source(self.source, self.stop_event)
-            for pcm in capture:
+            for frame in capture:
+                audio_input, pcm = frame if self.source == COMBINED else (None, frame)
                 with self.cv:
-                    self._queue(self.segmenter.feed(pcm))
+                    self._queue(audio_input, self.segmenters[audio_input].feed(pcm))
                     if self.stop_event.is_set():
                         break
         except Exception as error:
@@ -186,37 +193,54 @@ class Meeting:
                     self.capture_error = str(error) or type(error).__name__
         finally:
             with self.cv:
-                self._queue(self.segmenter.finish())
+                for audio_input, segmenter in self.segmenters.items():
+                    self._queue(audio_input, segmenter.finish())
                 self.input_done = True
                 self.state, self.detail = "stopping", "Finishing the last speech chunk"
                 self.changed()
 
-    def _process(self, model, chunk, options, generation):
-        previous = self.paragraphs[-1].lang if self.paragraphs else None
-        lang, text, scores, reason = model.recognize(chunk, options, previous)
+    def _process(self, model, audio_input, chunk, options, generation):
+        previous = self.previous_languages.get(audio_input)
+        recognition_options = options
+        if audio_input is not None and options.lock is None:
+            language = options.allowed[0] if audio_input == "desktop" else options.allowed[-1]
+            recognition_options = replace(options, allowed=(language,))
+        lang, text, scores, reason = model.recognize(chunk, recognition_options, previous)
+        if recognition_options is not options:
+            reason = "configured input language"
         texts = {lang: text} if text else {}
         timing = {"start": chunk.start / RATE, "end": (chunk.start + len(chunk.pcm) // 2) / RATE,
                   "final": chunk.final}
+        if audio_input is not None:
+            timing["input"] = audio_input
 
         def current():
-            return chunk.final or (generation == self.generation and chunk.start == self.open_start)
+            return chunk.final or (generation == self.generation and
+                                   chunk.start == self.open_starts.get(audio_input))
 
         def publish(event, caption, target=None, **fields):
             with self.cv:
                 visible = current()
                 if visible and (target is None or caption):
                     if target is None:
-                        self.draft_english = None
+                        self.draft_english.pop(audio_input, None)
                     if chunk.final:
                         if target is None:
-                            self.draft = None
-                            if caption and previous != lang:
-                                self.paragraphs.append(Paragraph(lang, chunk.start))
+                            self.drafts.pop(audio_input, None)
+                            if caption:
+                                last = self.paragraphs[-1] if self.paragraphs else None
+                                if last is None or (last.lang, last.input) != (lang, audio_input):
+                                    self.paragraphs.append(Paragraph(lang, chunk.start, input=audio_input))
+                                self.previous_languages[audio_input] = lang
                         if caption:
                             self.paragraphs[-1].append({target or lang: caption})
+                    elif text:
+                        draft = {"lang": lang, "start": timing["start"], "texts": dict(texts)}
+                        if audio_input is not None:
+                            draft["input"] = audio_input
+                        self.drafts[audio_input] = draft
                     else:
-                        self.draft = {"lang": lang, "start": timing["start"],
-                                      "texts": dict(texts)} if text else None
+                        self.drafts.pop(audio_input, None)
                     self.changed()
                     if self.debug and (target or lang) == "en" and caption and caption.strip():
                         self._mark_english(caption, timing)
@@ -229,8 +253,14 @@ class Meeting:
 
         if not publish("recognition", text, scores=scores, reason=reason):
             return
-        target = options.shared
-        if text and lang != target and (chunk.final or options.mode == "live"):
+        if not text or (not chunk.final and options.mode != "live"):
+            return
+        targets = [options.shared]
+        if audio_input == "mic" and len(options.allowed) == 2 and options.allowed[0] != options.shared:
+            targets.append(options.allowed[0])
+        for target in targets:
+            if target == lang:
+                continue
             with self.cv:
                 if not current():
                     return
@@ -246,7 +276,7 @@ class Meeting:
                           offset=len(self.paragraphs[-1].texts["en"]) - len(caption))
             self.final_english.append(marker)
         else:
-            self.draft_english = marker
+            self.draft_english[timing.get("input")] = marker
         self.english_revisions.add(self.revision)
 
     def _run(self, device):
@@ -267,7 +297,18 @@ class Meeting:
                             model = self.model_factory()
                         else:
                             model = DemoModels() if self.source == "demo" else LocalModels(device)
+                        if self.source == COMBINED:
+                            segmenters = {
+                                audio_input: Segmenter(
+                                    speech_detector=SpeechDetector() if self.model_factory is None else None,
+                                    max_seconds=5,
+                                )
+                                for audio_input in INPUT_ROLES
+                            }
+                        else:
+                            segmenters = {None: Segmenter()}
                         with self.cv:
+                            self.segmenters = segmenters
                             if not self.stop_event.is_set():
                                 capture_thread = Thread(target=self._capture, daemon=True)
                                 capture_thread.start()
@@ -276,10 +317,14 @@ class Meeting:
                                 self.changed()
                     while capture is not None:
                         with self.cv:
-                            self.cv.wait_for(lambda: self.jobs or self.input_done)
-                            if not self.jobs:
+                            self.cv.wait_for(lambda: self.final_jobs or self.draft_jobs or self.input_done)
+                            if self.final_jobs:
+                                job = self.final_jobs.popleft()
+                            elif self.draft_jobs:
+                                first = next(iter(self.draft_jobs))
+                                job = self.draft_jobs.pop(first)
+                            else:
                                 break
-                            job = self.jobs.popleft()
                         self._process(model, *job)
                     if self.capture_error is not None:
                         raise RuntimeError(self.capture_error)
@@ -305,9 +350,10 @@ class Meeting:
         with self.cv:
             self.events = None
             self.pending_events.clear()
-            self.jobs.clear()
-            self.draft = None
-            self.draft_english = None
+            self.final_jobs.clear()
+            self.draft_jobs.clear()
+            self.drafts.clear()
+            self.draft_english.clear()
             self.state = "error" if error is not None else "finished"
             self.detail = error or ("Transcript saved" if self.export else "No speech captured")
             self.changed()

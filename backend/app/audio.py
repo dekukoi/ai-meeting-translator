@@ -1,8 +1,11 @@
-"""One selectable local input, delivered as 16 kHz mono signed little-endian PCM."""
+"""Local audio capture delivered as 16 kHz mono signed little-endian PCM."""
+from collections import deque
+from contextlib import closing
 import json
 from pathlib import Path
 import selectors
 import subprocess
+from threading import Condition, Event, Thread
 from time import monotonic
 
 from .captions import FRAME_BYTES, RATE
@@ -18,6 +21,9 @@ SAMPLES = ROOT / "ai-translator-sample-audio"
 
 AUTO_OUTPUT = "pulse:@DEFAULT_MONITOR@"
 AUTO_INPUT = "pulse:@DEFAULT_SOURCE@"
+COMBINED = "desktop-and-mic"
+DEFAULT_ROUTE_TIMEOUT = 3
+DEFAULT_UNAVAILABLE = "System audio default unavailable. Refresh audio sources."
 
 
 def default_device(source):
@@ -32,6 +38,18 @@ def default_device(source):
     return name + ".monitor" if output else name
 
 
+def _wait_for_default_change(source, previous, stop):
+    deadline = monotonic() + DEFAULT_ROUTE_TIMEOUT
+    while not stop.is_set():
+        name = default_device(source)
+        if name and name != previous:
+            return name
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise RuntimeError("parec lost its audio source" if name else DEFAULT_UNAVAILABLE)
+        stop.wait(min(remaining, 0.25))
+
+
 def sources():
     items = [{"id": "demo", "label": "Guided demo · scripted captions"}]
     for key, (label, file) in CLIPS.items():
@@ -41,13 +59,19 @@ def sources():
         raw = subprocess.check_output(["pactl", "--format=json", "list", "sources"],
                                       timeout=3, stderr=subprocess.DEVNULL)
         for device in json.loads(raw):
-            kind = "Speaker monitor" if device["name"].endswith(".monitor") else "Microphone / input"
-            items.append({"id": "pulse:" + device["name"], "label": f"{kind} · {device['description']}"})
+            name, description = device["name"], device["description"]
+            output = name.endswith(".monitor")
+            label = "Speaker monitor" if output else "Microphone / input"
+            items.append({"id": "pulse:" + name, "label": f"{label} · {description}",
+                          "kind": "output" if output else "input",
+                          "device_name": description.removeprefix("Monitor of ") if output else description})
         physical = {item["id"] for item in items}
         for source in (AUTO_OUTPUT, AUTO_INPUT):
             name = default_device(source)
             if name and "pulse:" + name in physical:
                 items.append({"id": source, "label": "Automatic (system default)", "target": "pulse:" + name})
+        if {AUTO_OUTPUT, AUTO_INPUT} <= {item["id"] for item in items}:
+            items.append({"id": COMBINED, "label": "Desktop Audio + Microphone"})
         return items, None
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         return items, "Audio devices unavailable. Check PulseAudio or PipeWire and pactl."
@@ -88,6 +112,9 @@ def frames(source, stop, on_route=None):
         return
     if stop.is_set():
         return
+    if source == COMBINED:
+        yield from _combined_frames(stop, on_route)
+        return
     if source in CLIPS:
         file = SAMPLES / CLIPS[source][1]
         decoder, process = _start_recording(file)
@@ -98,19 +125,28 @@ def frames(source, stop, on_route=None):
     name = default_device(source) if automatic else source.removeprefix("pulse:")
     while not stop.is_set():
         if not name:
-            raise RuntimeError("System audio default unavailable. Refresh audio sources.")
+            raise RuntimeError(DEFAULT_UNAVAILABLE)
         # WirePlumber can silently move a named stream when the default changes.
         # Pin each recorder. Automatic capture chooses when to reopen on a new device.
         process = _launch(["parec", "--property=node.dont-reconnect=true", "--raw", f"--rate={RATE}", "--channels=1", "--format=s16le",
                            "--latency-msec=100", "--device", name])
         next_check = monotonic() + 1
         next_name = name
+        unavailable_since = None
 
         def route_changed():
-            nonlocal next_check, next_name
+            nonlocal next_check, next_name, unavailable_since
             if monotonic() >= next_check:
-                next_name = default_device(source)
-                next_check = monotonic() + 1
+                resolved = default_device(source)
+                now = monotonic()
+                next_check = now + 1
+                if resolved:
+                    unavailable_since = None
+                    next_name = resolved
+                elif unavailable_since is None:
+                    unavailable_since = now
+                elif now - unavailable_since >= DEFAULT_ROUTE_TIMEOUT:
+                    raise RuntimeError(DEFAULT_UNAVAILABLE)
             return next_name != name
 
         announced = False
@@ -121,11 +157,55 @@ def frames(source, stop, on_route=None):
             yield pcm
         if stop.is_set():
             return
-        if automatic and next_name == name:
-            next_name = default_device(source)
-        if next_name == name:
+        if not automatic:
             raise RuntimeError("parec lost its audio source")
-        name = next_name
+        name = next_name if next_name != name else _wait_for_default_change(source, name, stop)
+
+
+def _combined_frames(stop, on_route):
+    done = Event()
+    ready = Condition()
+    inputs = [(AUTO_OUTPUT, "desktop", "Desktop Audio"), (AUTO_INPUT, "mic", "Microphone")]
+    pending = deque(maxlen=8)
+    failures = []
+
+    def read(source, kind, label):
+        try:
+            with closing(frames(source, done)) as capture:
+                for frame in capture:
+                    if len(frame) == FRAME_BYTES:
+                        with ready:
+                            pending.append((kind, frame))
+                            ready.notify()
+            if not done.is_set():
+                raise RuntimeError("capture ended")
+        except Exception as error:
+            with ready:
+                failures.append(f"{label}: {error}")
+                ready.notify()
+
+    workers = [Thread(target=read, args=entry) for entry in inputs]
+    announced = False
+    try:
+        for worker in workers:
+            worker.start()
+        while not stop.is_set():
+            with ready:
+                if failures:
+                    raise RuntimeError(failures[0])
+                if not pending:
+                    ready.wait(timeout=0.1)
+                    continue
+                frame = pending.popleft()
+            if on_route and not announced:
+                on_route(COMBINED)
+                announced = True
+            yield frame
+    finally:
+        done.set()
+        for worker in workers:
+            if worker.ident is not None:
+                worker.join()
 
 
 def _read_pcm(process, stop, decoding=None, reroute=None):

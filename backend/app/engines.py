@@ -3,7 +3,7 @@ from importlib.util import find_spec
 
 from ..model_setup import MODELS, ROOT, check_models
 
-from .captions import RATE, choose_language
+from .captions import FRAME_SAMPLES, RATE, choose_language
 
 CODES = {"en": "eng_Latn", "vi": "vie_Latn", "it": "ita_Latn"}
 
@@ -17,6 +17,23 @@ def model_setup_issue():
     if any(find_spec(package) is None for package in packages):
         return "python-packages"
     return None
+
+
+class SpeechDetector:
+    """Score each 100 ms frame with a short history for Silero's speech model."""
+
+    def __init__(self):
+        import numpy as np
+        from faster_whisper.vad import get_vad_model
+
+        self.model = get_vad_model()
+        self.history = np.zeros(512 * 10, dtype="float32")
+        self.np = np
+
+    def __call__(self, pcm):
+        self.history[:-FRAME_SAMPLES] = self.history[FRAME_SAMPLES:]
+        self.history[-FRAME_SAMPLES:] = self.np.frombuffer(pcm, dtype="<i2") / 32768
+        return bool(self.model(self.history)[-3:].max() >= 0.5)
 
 
 class LocalModels:

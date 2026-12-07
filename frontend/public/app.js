@@ -5,6 +5,7 @@ const languages = {
 };
 const order = Object.keys(languages);
 const roleLabels = {shared: 'Shared', other: 'Other speaker', mine: 'You'};
+const inputRoles = {desktop: 'other', mic: 'mine'};
 const defaultRoles = {other: 'it', shared: 'en', mine: 'vi'};
 const languageOptions = order.map((id) => ({id, label: languages[id].option}));
 const activeStates = ['loading', 'listening', 'stopping'];
@@ -13,6 +14,8 @@ const statusLabels = {
   stopping: 'Stopping', finished: 'Finished', error: 'Meeting error',
 };
 const demoLabel = 'Guided demo · scripted captions';
+const combinedSource = 'desktop-and-mic';
+const combinedLabel = 'Desktop Audio + Microphone';
 const audioKinds = {
   desktop: {label: 'Desktop Audio', direction: 'output', automatic: 'pulse:@DEFAULT_MONITOR@'},
   mic: {label: 'Microphone', direction: 'input', automatic: 'pulse:@DEFAULT_SOURCE@'},
@@ -30,7 +33,9 @@ const audioDeviceLabel = byId('audio-device-label');
 const audioDeviceNote = byId('audio-device-note');
 const activeSource = byId('active-source');
 const languageSelects = {other: byId('other-language'), shared: byId('shared-language'), mine: byId('my-language')};
+const languagesNote = byId('languages-note');
 const lock = byId('lock');
+const lockNote = byId('lock-note');
 const mode = byId('mode');
 const device = byId('device');
 const action = byId('action');
@@ -134,13 +139,14 @@ function selectOptions(select, items, value) {
 
 function captionParagraphs() {
   const paragraphs = [...(state?.paragraphs ?? [])];
-  const draft = state?.draft;
-  if (draft) {
-    const last = paragraphs.at(-1);
-    if (last?.lang === draft.lang) {
-      paragraphs[paragraphs.length - 1] = {...last, draft: draft.texts};
+  const drafts = state?.drafts ?? (state?.draft ? [state.draft] : []);
+  const lastIndex = paragraphs.length - 1;
+  const last = paragraphs[lastIndex];
+  for (const draft of drafts) {
+    if (last?.lang === draft.lang && last.input === draft.input) {
+      paragraphs[lastIndex] = {...last, draft: draft.texts};
     } else {
-      paragraphs.push({lang: draft.lang, texts: {}, draft: draft.texts});
+      paragraphs.push({lang: draft.lang, input: draft.input, texts: {}, draft: draft.texts});
     }
   }
   return paragraphs;
@@ -174,13 +180,15 @@ function renderCaptions(options, roles) {
     pane.setAttribute('aria-label', `${roleLabels[role]} · ${languages[lang].option}`);
     feed.setAttribute('aria-label', `${roleLabels[role]} · ${languages[lang].option} captions`);
     const english = lang === 'en' && state?.english_publications?.length
-      ? {feed, finals: [], draft: null, draftOffset: 0} : null;
+      ? {feed, finals: [], drafts: new Map()} : null;
     if (english) englishPanes.push(english);
 
     let count = 0;
     for (const [index, paragraph] of paragraphs.entries()) {
       const spoken = paragraph.lang === lang;
-      if (!spoken && role !== 'shared') continue;
+      if (paragraph.input) {
+        if (role === 'mine' && paragraph.input !== 'mic') continue;
+      } else if (!spoken && role !== 'shared') continue;
       const final = paragraph.texts[lang] ?? '';
       const draft = paragraph.draft?.[lang] ?? '';
       if (!final && !draft) continue;
@@ -195,7 +203,8 @@ function renderCaptions(options, roles) {
         rows.push({row, label, finalText, draftText});
       }
       const {row, label, finalText, draftText} = rows[count++];
-      const author = paragraph.lang === roles.other ? 'other' : paragraph.lang === roles.mine ? 'mine' : '';
+      const author = inputRoles[paragraph.input] ??
+        (paragraph.lang === roles.other ? 'other' : paragraph.lang === roles.mine ? 'mine' : '');
       row.dataset.author = author;
       const provenance = `${spoken ? 'Spoken in' : 'Translated from'} ${languages[paragraph.lang].option}`;
       setText(label, author ? `${provenance} · ${roleLabels[author]}` : provenance);
@@ -204,10 +213,7 @@ function renderCaptions(options, roles) {
       setText(draftText, final && draft ? ' ' + draft : draft);
       if (english) {
         if (final) english.finals[index] = finalText;
-        if (draft) {
-          english.draft = draftText;
-          english.draftOffset = final ? 1 : 0;
-        }
+        if (draft) english.drafts.set(paragraph.input, {node: draftText, offset: final ? 1 : 0});
       }
     }
     while (rows.length > count) rows.pop().row.remove();
@@ -243,9 +249,10 @@ function collectVisibleEnglish(english, revisions) {
   for (const marker of state.english_publications) {
     if (revisions.has(marker.revision) || pending.has(marker.revision) ||
         accepted.has(marker.revision) || failed.has(marker.revision)) continue;
-    const node = marker.final ? english.finals[marker.paragraph] : english.draft;
+    const draft = english.drafts.get(marker.input);
+    const node = marker.final ? english.finals[marker.paragraph] : draft?.node;
     if (!node?.firstChild) continue;
-    const offset = marker.offset + (marker.final ? 0 : english.draftOffset);
+    const offset = marker.offset + (marker.final ? 0 : draft.offset);
     if (!textOffsets.has(node)) {
       // Snapshot ranges use code points. DOM ranges use UTF-16 code units.
       const offsets = [0];
@@ -314,6 +321,7 @@ function scheduleObservation() {
 
 function describeSource(id) {
   if (id === 'demo') return 'A 16-second preview with scripted captions. No microphone or models needed.';
+  if (id === combinedSource) return 'Captures call playback and your mic separately using the system default output and microphone.';
   if (id.startsWith('clip:')) return 'Uses local speech recognition and translation on a bundled recording.';
   if (sourceKind(id) === 'desktop') return 'Captions sounds your laptop plays, including voices from the call.';
   return 'Captions speech picked up by the selected microphone.';
@@ -399,7 +407,15 @@ function render() {
     selectOptions(select, choices, settings.roles[role] ?? '');
     select.disabled = blocked || active;
   }
-  selectOptions(lock, [{id: '', label: 'Automatic (Alt+0)'}, ...options.allowed.map((id, index) => ({
+  const combined = (active ? state.source : settings.source) === combinedSource;
+  const unlockedLabel = combined ? 'Use speaker languages (Alt+0)' : 'Automatic (Alt+0)';
+  setText(languagesNote, combined
+    ? 'Set the other speaker’s language for desktop audio and your language for the microphone.'
+    : 'Each speaker pane shows the original speech. The blue pane shows captions in the shared language.');
+  setText(lockNote, combined
+    ? 'A lock overrides the speaker languages on both inputs.'
+    : 'Lock to a spoken language to reprocess the current speech chunk.');
+  selectOptions(lock, [{id: '', label: unlockedLabel}, ...options.allowed.map((id, index) => ({
     id, label: `${languages[id].option} (Alt+${index + 1})`,
   }))], options.lock ?? '');
   lock.disabled = configBlocked;
@@ -438,7 +454,7 @@ function render() {
   refreshSources.disabled = findingSources;
   download.hidden = !state?.export;
   if (state?.export) download.download = `${state.run}-transcript.md`;
-  board.hidden = !(active || state?.paragraphs.length || state?.draft);
+  board.hidden = !(active || state?.paragraphs.length || state?.draft || state?.drafts?.length);
   emptyBoard.hidden = !board.hidden;
   showText(emptyHint, demoSelected ? 'Start the guided demo to see Italian, English, and Vietnamese captions.'
     : setupMessage ? ''

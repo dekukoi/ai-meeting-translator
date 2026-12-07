@@ -12,7 +12,9 @@ From the repository root, start the HTTP server with `python3 -m backend.app`. I
 
 Install the playback decoder as a system dependency. Playback uses FFmpeg first and falls back to GStreamer when the `ffmpeg` executable is missing. If the decoder starts and cannot read the recording, the app reports a playback error.
 
-For an in-person meeting, select the microphone. For a call, choose **Desktop Audio**. Automatic capture follows the current default output monitor or microphone. Choosing a named device pins capture to it. To select a different audio source, stop the current meeting and start another. On Linux Mint, `pulseaudio-utils` provides `pactl` and `parec`.
+For an in-person meeting, select the microphone. For a call, choose **Desktop Audio**. Automatic capture follows the current default output monitor or microphone. Choosing a named device pins capture to it. For both at once, select **Desktop Audio + Microphone**. The app detects speech and recognizes chunks independently on each input. To select a different audio source, stop the current meeting and start another. On Linux Mint, `pulseaudio-utils` provides `pactl` and `parec`.
+
+In combined capture, each input has its own pause detection, five-second speech chunk limit, and draft. The first allowed language is for desktop audio and the last is for the microphone. An explicit language lock applies to both. Final chunks take priority over pending drafts on the shared inference worker.
 
 The real pipeline expects a CTranslate2 Whisper model under `models/whisper`, a CTranslate2 NLLB model under `models/nllb`, and the matching Hugging Face tokenizer under `models/nllb-tokenizer`. Follow the [model setup](../docs/model-setup.md) for dependencies and preparation. Select **CPU** under **Advanced setup → Recognition device** to run Whisper on CPU. NVIDIA GPU mode uses `int8_float16` for Whisper. CPU mode uses `int8`. NLLB translation uses CPU in both modes.
 
